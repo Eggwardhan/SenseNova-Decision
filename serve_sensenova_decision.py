@@ -38,7 +38,9 @@ from sensenova_decision.calibration import (
     resolve_profile_and_route,
 )
 from sensenova_decision.fast_runtime.constants import (
+    BLOCK_BIDIRECTIONAL_MODES,
     WARMUP_GRAPH_BUCKETS,
+    resolve_block_bidirectional_mode,
     resolve_cuda_graph_mode,
 )
 from sensenova_decision.structured import image_reference, is_structured
@@ -530,6 +532,9 @@ class SafetensorsWorker(Backend):
         raw_graph_arg = getattr(args, "cuda_graph", "auto")
         self.configured_cuda_graph = resolve_cuda_graph_mode(raw_graph_arg, env={})
         self.cuda_graph = resolve_cuda_graph_mode(raw_graph_arg)
+        raw_bb_arg = getattr(args, "block_bidirectional", "auto")
+        self.configured_block_bidirectional = resolve_block_bidirectional_mode(raw_bb_arg, env={})
+        self.block_bidirectional = resolve_block_bidirectional_mode(raw_bb_arg)
         self.fast_kernels = not bool(getattr(args, "no_fast_kernels", False))
         self.enable_profile_routes = bool(getattr(args, "enable_profile_routes", False))
         self.allow_request_profile = bool(getattr(args, "allow_request_profile", False))
@@ -594,6 +599,8 @@ class SafetensorsWorker(Backend):
             fast_kernels=self.fast_kernels,
             cuda_graph=self.cuda_graph,
             configured_cuda_graph=self.configured_cuda_graph,
+            block_bidirectional=self.block_bidirectional,
+            configured_block_bidirectional=self.configured_block_bidirectional,
             defer_warmup=True,
             base_model=self.primary_model,
             enable_profile_routes=self.enable_profile_routes,
@@ -605,6 +612,24 @@ class SafetensorsWorker(Backend):
             snap = status_fn()
             with self._health_lock:
                 self._runtime_snapshot = dict(snap)
+            bb_info = snap.get("block_bidirectional")
+            if isinstance(bb_info, dict):
+                summary_line = (
+                    "Block-bidirectional runtime: "
+                    f"configured={bb_info.get('configured_mode', self.configured_block_bidirectional)} "
+                    f"effective={bb_info.get('mode', self.block_bidirectional)} "
+                    f"enabled={bool(bb_info.get('enabled', False))} "
+                    f"reason={bb_info.get('reason', 'unknown')} "
+                    f"source={bb_info.get('capability_source', 'model_config')}."
+                )
+                logger.info("%s", summary_line)
+                print(summary_line, file=sys.stderr, flush=True)
+                if bb_info.get("reason") == "enabled_opt_in":
+                    logger.warning(
+                        "Block-bidirectional attention is forced 'on' for a non-causal checkpoint "
+                        "(state tokens no longer attend to question tokens); outputs may differ from "
+                        "unmasked sequential evaluation."
+                    )
         return loaded
 
     def available(self):
@@ -656,6 +681,16 @@ class SafetensorsWorker(Backend):
             "fla_fast_path": fla_info,
             "prefill_fusion": dict(runtime.get("prefill_fusion", {})),
             "cuda_graph": cuda_graph_info,
+            "block_bidirectional": dict(
+                runtime.get(
+                    "block_bidirectional",
+                    {
+                        "mode": self.block_bidirectional,
+                        "configured_mode": self.configured_block_bidirectional,
+                        "enabled": False,
+                    },
+                )
+            ),
             "fp32_heads": dict(runtime.get("fp32_heads", {})),
             "readout_precision": dict(runtime.get("readout_precision", {})),
         }
@@ -1137,9 +1172,25 @@ def parse_args(argv=None):
         help="Safetensors CUDA Graph mode (default: auto, pre-warmed before binding the HTTP port)",
     )
     parser.add_argument(
+        "--block-bidirectional",
+        action=_TrackExplicitAction,
+        default="auto",
+        choices=list(BLOCK_BIDIRECTIONAL_MODES),
+        help=(
+            "Safetensors block-bidirectional attention for multiple questions sharing a state: "
+            "auto, on, or off (default: auto; SENSENOVA_BLOCK_BIDIRECTIONAL overrides; "
+            "auto stays off on unmasked non-causal checkpoints; forcing 'on' on a non-causal "
+            "checkpoint changes attention semantics and may alter outputs)"
+        ),
+    )
+    parser.add_argument(
         "--no-fast-kernels",
         action="store_true",
-        help="Disable Safetensors FLA autotuner cache seeding and fused BF16 prefill kernels",
+        help=(
+            "Disable Safetensors FLA autotuner cache seeding, fused BF16 prefill kernels, and "
+            "block-bidirectional attention for multiple questions sharing a state "
+            "(independent of single-question --cuda-graph)"
+        ),
     )
     parser.add_argument(
         "--allow-request-profile",
@@ -1153,7 +1204,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     explicit_profile = bool(getattr(args, "_explicit_profile", False))
     explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False))
-    # A standalone Safetensors snapshot ships without the GGUF launcher.
+    explicit_block_bidirectional = bool(getattr(args, "_explicit_block_bidirectional", False))
     if (args.safetensors is None and args.model_dir is None
             and not (ROOT / Path(LAUNCH[-1]).name).exists() and (ROOT / "model.safetensors").is_file()):
         args.safetensors = ROOT
@@ -1162,6 +1213,7 @@ def parse_args(argv=None):
     if not args.safetensors and (
         explicit_profile
         or explicit_cuda_graph
+        or explicit_block_bidirectional
         or args.profile != "raw"
         or args.enable_profile_routes
         or args.no_fast_kernels
@@ -1169,9 +1221,14 @@ def parse_args(argv=None):
         or args.model_name != MODEL
     ):
         parser.error(
-            "--profile, --enable-profile-routes, --cuda-graph, --no-fast-kernels, "
+            "--profile, --enable-profile-routes, --cuda-graph, --block-bidirectional, --no-fast-kernels, "
             "--allow-request-profile and non-default --model-name require --safetensors"
         )
+    if args.safetensors:
+        try:
+            resolve_block_bidirectional_mode(args.block_bidirectional)
+        except InputValidationError as exc:
+            parser.error(str(exc))
     if not 0 <= args.port <= 65535 or args.max_request_mib < 1 or args.max_inflight < 1:
         parser.error("Expected a valid port and positive request limits")
     if args.media_root:

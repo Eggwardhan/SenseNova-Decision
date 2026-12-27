@@ -317,6 +317,7 @@ def install_fast_prefill(
                     elif _pack_mlp_from_live_weights(mlp, allow_cpu=allow_cpu_for_testing):
                         mlp._sensenova_allow_cpu_pack = bool(allow_cpu_for_testing)
                         mlp._sensenova_orig_mlp_forward = mlp.forward
+                        _packed_swiglu_ffn_forward._sensenova_managed_forward = True
                         mlp.forward = types.MethodType(_packed_swiglu_ffn_forward, mlp)
                         ffn_count += 1
 
@@ -331,6 +332,7 @@ def install_fast_prefill(
                     ):
                         if not hasattr(norm_mod, "_sensenova_orig_rmsnorm_forward"):
                             norm_mod._sensenova_orig_rmsnorm_forward = norm_mod.forward
+                            _fused_decoder_rmsnorm_forward._sensenova_managed_forward = True
                             norm_mod.forward = types.MethodType(_fused_decoder_rmsnorm_forward, norm_mod)
                         norm_count += 1
 

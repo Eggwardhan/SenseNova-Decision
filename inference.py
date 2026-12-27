@@ -15,6 +15,10 @@ from sensenova_decision.calibration import (
     PROFILE_ALIASES,
     resolve_profile_and_route,
 )
+from sensenova_decision.fast_runtime.constants import (
+    BLOCK_BIDIRECTIONAL_MODES,
+    resolve_block_bidirectional_mode,
+)
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -39,6 +43,8 @@ class SenseNovaDecisionModel:
         fast_kernels=True,
         cuda_graph="lazy",
         configured_cuda_graph=None,
+        block_bidirectional="auto",
+        configured_block_bidirectional=None,
         defer_warmup=False,
         base_model=DEFAULT_BASE_MODEL,
         enable_profile_routes=False,
@@ -61,6 +67,8 @@ class SenseNovaDecisionModel:
             and fast_kernels is True
             and cuda_graph == "lazy"
             and configured_cuda_graph is None
+            and block_bidirectional == "auto"
+            and configured_block_bidirectional is None
             and not defer_warmup
             and base_model == DEFAULT_BASE_MODEL
             and not enable_profile_routes
@@ -79,6 +87,8 @@ class SenseNovaDecisionModel:
                 fast_kernels=fast_kernels,
                 cuda_graph=cuda_graph,
                 configured_cuda_graph=configured_cuda_graph,
+                block_bidirectional=block_bidirectional,
+                configured_block_bidirectional=configured_block_bidirectional,
                 defer_warmup=defer_warmup,
                 base_model=base_model,
                 enable_profile_routes=enable_profile_routes,
@@ -111,6 +121,8 @@ def load_model(
     fast_kernels=True,
     cuda_graph="lazy",
     configured_cuda_graph=None,
+    block_bidirectional="auto",
+    configured_block_bidirectional=None,
     defer_warmup=False,
     base_model=DEFAULT_BASE_MODEL,
     enable_profile_routes=False,
@@ -128,6 +140,8 @@ def load_model(
         fast_kernels=fast_kernels,
         cuda_graph=cuda_graph,
         configured_cuda_graph=configured_cuda_graph,
+        block_bidirectional=block_bidirectional,
+        configured_block_bidirectional=configured_block_bidirectional,
         defer_warmup=defer_warmup,
         base_model=base_model,
         enable_profile_routes=enable_profile_routes,
@@ -199,11 +213,28 @@ def build_parser():
         help="CUDA Graph capture mode for CLI runs (default: off)",
     )
     parser.add_argument(
+        "--block-bidirectional",
+        "--block_bidirectional",
+        dest="block_bidirectional",
+        default="auto",
+        choices=list(BLOCK_BIDIRECTIONAL_MODES),
+        help=(
+            "Block-bidirectional attention for multiple questions sharing a state: "
+            "auto, on, or off (default: auto; SENSENOVA_BLOCK_BIDIRECTIONAL overrides; "
+            "auto stays off on unmasked non-causal checkpoints; forcing 'on' on a non-causal "
+            "checkpoint changes attention semantics and may alter outputs)"
+        ),
+    )
+    parser.add_argument(
         "--no-fast-kernels",
         "--no_fast_kernels",
         dest="no_fast_kernels",
         action="store_true",
-        help="Disable FLA autotuner cache seeding and fused BF16 prefill kernels",
+        help=(
+            "Disable FLA autotuner cache seeding, fused BF16 prefill kernels, and "
+            "block-bidirectional attention for multiple questions sharing a state "
+            "(independent of single-question --cuda-graph)"
+        ),
     )
     return parser
 
@@ -213,6 +244,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     explicit_cli_profile = args.profile if getattr(args, "_explicit_profile", False) else None
     try:
+        resolved_bb = resolve_block_bidirectional_mode(args.block_bidirectional)
         payload = (
             json.load(sys.stdin)
             if args.input == Path("-")
@@ -234,6 +266,8 @@ def main(argv=None):
             profile=args.profile,
             fast_kernels=not args.no_fast_kernels,
             cuda_graph=args.cuda_graph,
+            block_bidirectional=resolved_bb,
+            configured_block_bidirectional=args.block_bidirectional,
             enable_profile_routes=args.enable_profile_routes,
             allow_request_profile=args.allow_request_profile,
         )

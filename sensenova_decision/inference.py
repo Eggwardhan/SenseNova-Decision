@@ -19,6 +19,7 @@ from .calibration import (
     resolve_profile_and_route,
 )
 from .fast_runtime import (
+    BlockBidirectionalRunner,
     BucketedCUDAGraphRunner,
     WARMUP_GRAPH_BUCKETS,
     cast_backbone_preserving_fp32_norm,
@@ -28,6 +29,8 @@ from .fast_runtime import (
     install_fast_prefill,
     probe_linear_attention_fast_path,
     release_fla_lease,
+    resolve_attention_config_flags,
+    resolve_block_bidirectional_mode,
     resolve_cuda_graph_mode,
     resolve_target_device,
     uninstall_fast_prefill,
@@ -108,6 +111,41 @@ def _disabled_fla_kernels(reason: str) -> dict:
     }
 
 
+def _apply_checkpoint_attention_config(backbone: dict, checkpoint_dir: Path) -> str:
+    cfg_path = checkpoint_dir / "config.json"
+    if not cfg_path.is_file():
+        return "builtin_config"
+    try:
+        raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Invalid checkpoint config.json at {cfg_path}: {exc}") from exc
+    if not isinstance(raw_cfg, dict):
+        raise ValueError(f"Expected JSON object in checkpoint config.json at {cfg_path}")
+
+    raw_text = raw_cfg.get("text_config")
+    if raw_text is not None and not isinstance(raw_text, dict):
+        raise ValueError("checkpoint config.json text_config must be an object")
+    text_src = raw_text if isinstance(raw_text, dict) else {}
+
+    flags = resolve_attention_config_flags(raw_cfg, text_src, prefix="checkpoint")
+    if not flags["found_any"]:
+        return "builtin_config"
+
+    target_text = dict(backbone.get("text_config", {}))
+    if flags["has_causal"]:
+        target_text["is_causal"] = flags["is_causal"]
+    if flags["root_has_bb"]:
+        backbone["block_bidirectional_prefix"] = flags["root_bb"]
+    if flags["text_has_bb"]:
+        target_text["block_bidirectional_prefix"] = flags["text_bb"]
+    if flags["root_mode"] is not None:
+        backbone["attention_mode"] = flags["root_mode"]
+    if flags["text_mode"] is not None:
+        target_text["attention_mode"] = flags["text_mode"]
+    backbone["text_config"] = target_text
+    return "checkpoint_config"
+
+
 def _disabled_prefill(reason: str) -> dict:
     return {
         "installed": False,
@@ -129,6 +167,8 @@ class Predictor:
         fast_kernels=True,
         cuda_graph="lazy",
         configured_cuda_graph=None,
+        block_bidirectional="auto",
+        configured_block_bidirectional=None,
         defer_warmup=False,
         base_model=MODEL,
         enable_profile_routes=False,
@@ -136,6 +176,7 @@ class Predictor:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        capability_source="model_config",
     ):
         self.model = model
         self.processor = processor
@@ -146,9 +187,21 @@ class Predictor:
         self.enable_profile_routes = bool(enable_profile_routes)
         self.allow_request_profile = bool(allow_request_profile)
         self.fast_kernels = bool(fast_kernels)
+        resolve_cuda_graph_mode(cuda_graph, env={})
         raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
         self.configured_cuda_graph_mode = resolve_cuda_graph_mode(raw_configured_graph, env={})
         self.cuda_graph_mode = resolve_cuda_graph_mode(cuda_graph)
+        resolve_block_bidirectional_mode(block_bidirectional, env={})
+        raw_configured_bb = (
+            block_bidirectional
+            if configured_block_bidirectional is None
+            else configured_block_bidirectional
+        )
+        self.configured_block_bidirectional_mode = resolve_block_bidirectional_mode(
+            raw_configured_bb, env={}
+        )
+        self.block_bidirectional_mode = resolve_block_bidirectional_mode(block_bidirectional)
+        self._closed = False
         self._predict_lock = threading.RLock()
         self.calibrator = (
             calibrator
@@ -166,6 +219,7 @@ class Predictor:
         self.readout_precision = describe_readout_precision(self.model)
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
+        self.block_bidirectional_runner: BlockBidirectionalRunner | None = None
 
         try:
             if self.fast_kernels and self.device.type == "cuda":
@@ -199,6 +253,15 @@ class Predictor:
                 configured_mode=self.configured_cuda_graph_mode,
             )
             self.model._graph_runner = self.graph_runner
+            self.block_bidirectional_runner = BlockBidirectionalRunner(
+                self.model,
+                mode=self.block_bidirectional_mode,
+                configured_mode=self.configured_block_bidirectional_mode,
+                fast_kernels=self.fast_kernels,
+                cuda_graph_mode=effective_graph_mode,
+                capability_source=capability_source,
+            )
+            self.model._block_bidir_runner = self.block_bidirectional_runner
 
             if self.cuda_graph_mode == "auto" and not defer_warmup:
                 self.warmup_cuda_graphs()
@@ -238,20 +301,35 @@ class Predictor:
                 if self.graph_runner is not None
                 else {"enabled": False, "mode": "off", "configured_mode": self.configured_cuda_graph_mode}
             ),
+            "block_bidirectional": (
+                self.block_bidirectional_runner.stats.to_dict()
+                if self.block_bidirectional_runner is not None
+                else {
+                    "enabled": False,
+                    "mode": self.block_bidirectional_mode,
+                    "configured_mode": self.configured_block_bidirectional_mode,
+                    "reason": "closed",
+                }
+            ),
             "fp32_heads": dict(self.fp32_heads),
             "readout_precision": {k: dict(v) for k, v in self.readout_precision.items()},
         }
 
     def close(self) -> None:
         with self._predict_lock:
+            self._closed = True
             if getattr(self, "_fla_lease_id", None) is not None:
                 release_fla_lease(self._fla_lease_id)
                 self._fla_lease_id = None
             if getattr(self, "graph_runner", None) is not None:
                 self.graph_runner.close()
                 self.graph_runner = None
+            if getattr(self, "block_bidirectional_runner", None) is not None:
+                self.block_bidirectional_runner.close()
+                self.block_bidirectional_runner = None
             if getattr(self, "model", None) is not None:
                 self.model._graph_runner = None
+                self.model._block_bidir_runner = None
 
     @torch.inference_mode()
     @_memory_hint(loading=False)
@@ -287,8 +365,21 @@ class Predictor:
         assert effective_profile is not None
 
         with self._predict_lock:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("Predictor is closed")
+            bb_runner = self.block_bidirectional_runner
+            bb_active = bool(bb_runner is not None and bb_runner.stats.enabled)
             try:
-                encoded_questions = list(self.processor.encode(encode_payload))
+                if isinstance(self.processor, DecisionProcessor):
+                    encoded_questions = list(
+                        self.processor.encode(
+                            encode_payload,
+                            use_prefix_cache=bb_active,
+                            compute_state_prefix_len=bb_active,
+                        )
+                    )
+                else:
+                    encoded_questions = list(self.processor.encode(encode_payload))
             except InputValidationError:
                 raise
             except OSError as exc:
@@ -296,13 +387,23 @@ class Predictor:
                     raise InputValidationError("Invalid image data") from exc
                 raise
 
-            raw_answers = {}
             tokens = 0
-            for qid, question in encoded_questions:
+            for _, question in encoded_questions:
                 tokens += question.inputs["input_ids"].numel()
-                raw_answers[qid] = self.model(
-                    question, encode_payload["questions"][qid].get("criteria")
+            criteria_by_qid = {
+                qid: encode_payload["questions"][qid].get("criteria")
+                for qid, _ in encoded_questions
+            }
+            if bb_runner is not None and bb_runner.stats.enabled:
+                raw_answers = bb_runner.predict_questions(
+                    encoded_questions,
+                    criteria_by_qid,
+                    sequential_fn=self.model,
                 )
+            else:
+                raw_answers = {}
+                for qid, question in encoded_questions:
+                    raw_answers[qid] = self.model(question, criteria_by_qid[qid])
             answers, profile_meta = self.calibrator.apply_answers_with_meta(
                 raw_answers, profile=effective_profile
             )
@@ -346,6 +447,8 @@ def load_model(
     fast_kernels=True,
     cuda_graph="lazy",
     configured_cuda_graph=None,
+    block_bidirectional="auto",
+    configured_block_bidirectional=None,
     defer_warmup=False,
     base_model=MODEL,
     enable_profile_routes=False,
@@ -355,6 +458,20 @@ def load_model(
     calibrator=None,
 ) -> Predictor:
     """Load a local model.safetensors file or a directory containing it."""
+    normalize_profile(profile, allow_none=False)
+    resolve_cuda_graph_mode(cuda_graph, env={})
+    raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
+    resolve_cuda_graph_mode(raw_configured_graph, env={})
+    resolve_cuda_graph_mode(cuda_graph)
+    resolve_block_bidirectional_mode(block_bidirectional, env={})
+    raw_configured_bb = (
+        block_bidirectional
+        if configured_block_bidirectional is None
+        else configured_block_bidirectional
+    )
+    resolve_block_bidirectional_mode(raw_configured_bb, env={})
+    resolve_block_bidirectional_mode(block_bidirectional)
+
     path = Path(model_path).expanduser()
     if path.is_dir():
         path /= "model.safetensors"
@@ -362,7 +479,9 @@ def load_model(
         raise FileNotFoundError(f"Expected a local .safetensors file at {path}")
     target_device = _device(device)
     config = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
-    backbone, head = config["backbone"], config["head"]
+    backbone = dict(config["backbone"])
+    head = config["head"]
+    capability_source = _apply_checkpoint_attention_config(backbone, path.parent)
     processor = AutoProcessor.from_pretrained(
         _processor_path(path.parent, processor_path), local_files_only=True, trust_remote_code=False
     )
@@ -389,6 +508,8 @@ def load_model(
         fast_kernels=fast_kernels,
         cuda_graph=cuda_graph,
         configured_cuda_graph=configured_cuda_graph,
+        block_bidirectional=block_bidirectional,
+        configured_block_bidirectional=configured_block_bidirectional,
         defer_warmup=defer_warmup,
         base_model=base_model,
         enable_profile_routes=enable_profile_routes,
@@ -396,4 +517,5 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        capability_source=capability_source,
     )

@@ -65,7 +65,14 @@ uv pip install --no-build-isolation "causal-conv1d>=1.5"
 | FP32 读出链路 | 全设备默认开启 | 在骨干转换为 `torch.bfloat16` 时保留 `final_norm`、`lm_head` 与四个 `ScalarHead` 的 `torch.float32` 参数、计算与输出精度，减少读出阶段的 16-bit 舍入平票。 |
 | FLA 调优缓存预填 | 未传 `--no-fast-kernels` 时开启 | 仅在单架构 CUDA 进程、所有可见 GPU 属性可读且已验证每块共享内存 `>=200 KiB`（如 NVIDIA H100 `sm_90` 227 KiB）、并且已安装版本、有序 `tuner.keys` 签名与正整数 `(num_warps, num_stages, num_ctas)` 严格匹配已验证组合（`flash-linear-attention 0.4.x` + `Triton 3.2.x`）时写入 8 个 FLA 内核的 12 条特化记录（共 `13` 个缓存键）。仓库 `uv.lock` 锁定的 `--extra cuda` 组合（`flash-linear-attention 0.6.2` / `Triton 3.9.0`）、每块共享内存 `<200 KiB` 或容量未知的显卡（如 `sm_89`、`sm_120`）、以及同进程混卡或任一可见卡属性查询异常的环境，均保守跳过预填（写入 `0` 个键）并直接走原生 Triton autotune。 |
 | 解码层 BF16 Prefill 融合 | 未传 `--no-fast-kernels` 时开启（CUDA BF16 + Triton） | 仅对解码层 `input_layernorm` 与 `post_attention_layernorm` 启用 `(1 + weight)` RMSNorm 融合，并将 `gate_proj.weight` 与 `up_proj.weight` 拼接为共享存储的 `packed_gate_up`（64 位行偏移 `silu(gate) * up`；超过 `32768` 词元时自动走分算分支）。初始化逐层拼接期间会短暂分配约 `90 MiB` 拼接缓冲，随后重绑为同一底层存储视图。 |
-| 离散分桶 CUDA Graph | CLI：`off`；Python：`lazy`；HTTP：`auto` | 提供 10 个离散序列长度桶（`192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`）共享图内存池捕获前向，每个已捕获分桶持有固定大小的输入、位置、掩码与 4 槽位读出静态缓冲，并在侧流完成预热同步。`auto` 模式下 HTTP 服务在绑定端口前显式预热 5 个常用分桶（`256, 512, 1024, 2048, 4096`），其余分桶在首次命中时按需捕获。超过 `4096` 词元、视频输入、非 CUDA 设备或检测到 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 时改走 Eager。环境变量 `SENSENOVA_CUDA_GRAPH=auto\|lazy\|off` 优先级高于命令行与 Python 参数（包括覆盖显式 `--cuda-graph off`）；`--no-fast-kernels` 仅关闭 FLA 预填与 Prefill 融合，关闭 CUDA Graph 需单独传 `--cuda-graph off`（且未设环境变量覆盖）。 |
+| 离散分桶 CUDA Graph（单题） | CLI：`off`；Python：`lazy`；HTTP：`auto` | 提供 10 个离散一维序列长度桶（`192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`）共享图内存池捕获前向，每个已捕获分桶持有固定大小的输入、位置、掩码（因果模型叠加下三角与有效列联合掩码）与 4 槽位读出静态缓冲，并在侧流完成预热同步。`auto` 模式下 HTTP 服务在绑定端口前显式预热 5 个常用分桶（`256, 512, 1024, 2048, 4096`），其余分桶在首次命中时按需捕获。单题超过 `4096` 词元、视频输入、非 CUDA 设备或检测到 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 时改走 Eager。环境变量 `SENSENOVA_CUDA_GRAPH=auto\|lazy\|off` 优先级高于命令行与 Python 参数（包括覆盖显式 `--cuda-graph off`）；`--no-fast-kernels` 会同时关闭 FLA 预填、Prefill 融合与共享状态的多问题分块双向注意力，但不会关闭单题 CUDA Graph，关闭 CUDA Graph 需单独传 `--cuda-graph off`（且未设环境变量覆盖）。 |
+| 共享状态的多问题分块双向注意力 | CLI / Python / HTTP：`auto` | 多题共用状态前缀，各题后缀互不可见（支持 `--block-bidirectional auto\|on\|off`、`block_bidirectional=...` 与优先级最高的 `SENSENOVA_BLOCK_BIDIRECTIONAL`）。默认 `auto` 在标准非因果权重（`is_causal=False`）下保持**关闭**，仅在 `fast_kernels=True` 且权重配置声明 `is_causal=True`、`block_bidirectional_prefix=True` 或 `attention_mode="block_bidirectional"` 时自动启用；传入 `--no-fast-kernels`（`fast_kernels=False`）会同步关闭。**强制 `on` 语义提示**：对非因果权重强制开启 `on` 会阻止状态词元回看问题词元，改变注意力语义，输出结果可能与逐题全双向推理不同。 |
+
+#### 共享状态分块双向注意力详细说明
+
+- **可观测性**：`serve_sensenova_decision.py` 启动时会在 `stderr` 输出一行 `Block-bidirectional runtime: ...` 模式摘要（同时写入 `INFO` 日志，对非因果权重强制 `on` 时额外输出告警）；`GET /health` 中的 `block_bidirectional` 字段提供完整状态（`configured_mode`、生效 `mode`、`enabled`、`reason`、`capability_source`、`checkpoint_is_causal`、`checkpoint_declares_block_bidirectional` 与命中/回退计数 `fast_path_calls`、`fast_path_questions`、`fallback_calls`、`fallback_reasons`）。
+- **配置来源与回退边界**：`capability_source` 仅依据包内 `sensenova_decision/config.json` 与可选权重目录 `config.json` 的注意力声明字段（不读取 Safetensors 文件元数据；显式 `null`、非布尔值以及根配置与 `text_config` 冲突均会直接拒绝）。单题、状态前缀不一致、后缀含媒体词元、工作集显存预算拆分或瞬态运行错误均会自动回退并保持固定边界语义（单题回退采用两段式注意力，不分配 `L×L` 掩码矩阵）；检测到前向钩子或覆盖 `forward` 时会失效已捕获图槽并走可触发原模块钩子的安全路径。
+- **三维 CUDA Graph 分桶**：开启 CUDA Graph 时，多问题路径按需捕获三维 `(P_bucket, M_bucket, S_bucket)` 分桶（`P` 覆盖 `128..4096`、`M` 为 `4, 8, 16, 32`、`S` 覆盖 `16..512`，LRU 上限 `8`），与单题一维预热分桶相互独立。
 
 > **显式 CPU / MPS 冷启动导入与执行器超时边界**：当显式传入 `--device cpu` 或 `--device mps` 时，SenseNova-Decision 自身运行时链路（设备解析、执行器建流、FLA 预填、Prefill 融合与 CUDA Graph）均跳过 `torch.cuda` 探测与建流；但上游 `transformers`（`Qwen3_5Model`）在全新 Python 进程首次导入模块时仍可能调用一次 `torch.cuda.is_available()`。此外，`serve_sensenova_decision.py` 中执行器的 `startup_timeout`（默认 `30 s`）仅限制工作线程启动与 CUDA 流初始化，不包含 `model.safetensors` 权重加载及可选 `auto` 图预捕获的总耗时，外部部署探针请按完整权重加载时间单独设置总超时。
 
@@ -133,6 +140,7 @@ predictor = load_model(
     profile="raw",
     fast_kernels=True,
     cuda_graph="lazy",
+    block_bidirectional="auto",
 )
 raw_result = predictor.predict(payload)
 decisive_result = predictor.predict(payload, profile="decisive", include_profile_meta=True)
