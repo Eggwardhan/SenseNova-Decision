@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://huggingface.co/sensenova/SenseNova-Decision-4B"><img src="docs/assets/badges/hugging-face.svg" alt="Hugging Face · Safetensors" height="20"></a>
   <a href="https://huggingface.co/sensenova/SenseNova-Decision-4B-GGUF"><img src="docs/assets/badges/hugging-face-gguf.svg" alt="Hugging Face · GGUF" height="20"></a>
+  <a href="https://modelscope.cn/models/sensenova/SenseNova-Decision-4B"><img src="https://img.shields.io/badge/%F0%9F%A4%96%20ModelScope-%E6%A8%A1%E5%9E%8B-purple" alt="ModelScope 上的 SenseNova-Decision-4B" height="20"></a>
   <br>
   <a href="https://github.com/OpenSenseNova/SenseNova-Decision/issues"><img src="docs/assets/badges/github-issues.svg" alt="GitHub Issues" height="20"></a>
   <a href="#%E4%B8%8A%E4%B8%8B%E6%96%87%E4%B8%8E%E8%BE%93%E5%85%A5%E7%BA%A6%E6%9D%9F"><img src="docs/assets/badges/context-zh.svg" alt="上下文上限 · 256K" height="20"></a>
