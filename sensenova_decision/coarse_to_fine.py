@@ -12,14 +12,14 @@ import math
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from . import InputValidationError
+from . import ContextLengthError, InputValidationError
 
 DEFAULT_IMAGE_MAX_PIXELS = 1_638_400
 HIGHRES_IMAGE_MAX_PIXELS = 3_276_800
 MIN_IMAGE_MAX_PIXELS = 65_536
 MAX_IMAGE_MAX_PIXELS = HIGHRES_IMAGE_MAX_PIXELS
 MAX_VIEWPORT_TILES = 32
-DEFAULT_MAX_FORWARD_PASSES = 16
+DEFAULT_MAX_EXTRA_FORWARD_PASSES = 16
 DEFAULT_PATCH_STRIDE = 32
 
 ViewportMode = Literal["off", "guided", "scan"]
@@ -107,29 +107,42 @@ def compute_image_grid_size(
 
 
 class ForwardPassBudget:
-    """Server-controlled request budget across all questions, tiles, and fallback passes."""
+    """Request forward-pass budget across base question passes and optional refinement work.
 
-    def __init__(self, limit: int, *, total_questions: int = 1) -> None:
-        resolved = validate_max_forward_passes(limit)
-        assert resolved is not None
+    When ``limit`` is ``None`` (default), every question retains one base pass and only
+    optional refinement/viewport passes are capped at ``extra_limit``. When ``limit`` is
+    set explicitly, it enforces a hard cap on total passes across the entire request.
+    """
+
+    def __init__(
+        self,
+        limit: int | None = None,
+        *,
+        total_questions: int = 1,
+        extra_limit: int = DEFAULT_MAX_EXTRA_FORWARD_PASSES,
+    ) -> None:
+        resolved = validate_max_forward_passes(limit, allow_none=True)
         if not _is_int(total_questions) or total_questions < 0:
             raise InputValidationError(f"total_questions must be >= 0, got {total_questions!r}")
-        if total_questions > resolved:
+        if not _is_int(extra_limit) or extra_limit < 0:
+            raise InputValidationError(f"extra_limit must be >= 0, got {extra_limit!r}")
+        if resolved is not None and total_questions > resolved:
             raise InputValidationError(
                 f"Request has {total_questions} questions, exceeding max_forward_passes ({resolved})"
             )
         self.limit = resolved
+        self._effective_limit = resolved if resolved is not None else int(total_questions) + int(extra_limit)
         self.used = 0
         self.input_tokens = 0
         self._reserved_questions = int(total_questions)
 
     @property
     def extra_remaining(self) -> int:
-        return max(0, self.limit - self.used - self._reserved_questions)
+        return max(0, self._effective_limit - self.used - self._reserved_questions)
 
     def consume(self, *, is_question_base: bool = False) -> bool:
         if is_question_base:
-            if self.used >= self.limit:
+            if self.used >= self._effective_limit:
                 return False
             self.used += 1
             self._reserved_questions = max(0, self._reserved_questions - 1)
@@ -321,7 +334,7 @@ def parse_coarse_to_fine_config(
 
 def resolve_predictor_defaults(
     processor: Any, image_max_pixels: int | None, coarse_to_fine: Any, max_forward_passes: int | None = None,
-) -> tuple[int, int | None, CoarseToFineConfig, int]:
+) -> tuple[int, int | None, CoarseToFineConfig, int | None]:
     """Resolve Predictor-local pixel budget, encode override, C2F config, and pass budget without mutating ``processor``."""
     proc_head = getattr(processor, "head", None)
     if image_max_pixels is not None:
@@ -334,10 +347,7 @@ def resolve_predictor_defaults(
         encode_px = resolved_px if MIN_IMAGE_MAX_PIXELS <= resolved_px <= MAX_IMAGE_MAX_PIXELS else None
     coarse_px = resolved_px if resolved_px >= MIN_IMAGE_MAX_PIXELS else DEFAULT_IMAGE_MAX_PIXELS
     c2f_cfg = parse_coarse_to_fine_config(coarse_to_fine, default_coarse_max_pixels=coarse_px)
-    fwd_limit = validate_max_forward_passes(
-        DEFAULT_MAX_FORWARD_PASSES if max_forward_passes is None else max_forward_passes
-    )
-    assert fwd_limit is not None
+    fwd_limit = validate_max_forward_passes(max_forward_passes, allow_none=True)
     return resolved_px, encode_px, c2f_cfg, fwd_limit
 
 
@@ -588,13 +598,13 @@ def _eval_tiles(
             break
         try:
             ans, toks = run_single_pass(win.crop_image(image), refine_max_pixels)
+        except ContextLengthError:
+            continue
         except InputValidationError:
             raise
         except ValueError:
             continue
         total_tokens += int(toks)
-        if budget is not None:
-            budget.record_tokens(toks)
         parsed = _unmap_answer(ans, win)
         if parsed is None:
             continue
@@ -618,10 +628,9 @@ def run_coarse_to_fine_bbox(
         if coarse_result is not None:
             return coarse_result[0], int(coarse_result[1])
         if budget is not None and not budget.consume(is_question_base=True):
-            raise InputValidationError(f"Request exceeded max_forward_passes ({budget.limit})")
+            cap = budget.limit if budget.limit is not None else budget._effective_limit
+            raise InputValidationError(f"Request exceeded max_forward_passes ({cap})")
         ans, toks = run_single_pass(image, cfg.coarse_max_pixels)
-        if budget is not None:
-            budget.record_tokens(toks)
         return ans, int(toks)
 
     if not cfg.enabled:
@@ -664,9 +673,9 @@ def run_coarse_to_fine_bbox(
             try:
                 fine_ans, fine_toks = run_single_pass(win.crop_image(image), cfg.refine_max_pixels)
                 total_tokens += int(fine_toks)
-                if budget is not None:
-                    budget.record_tokens(fine_toks)
                 parsed = _unmap_answer(fine_ans, win)
+            except ContextLengthError:
+                parsed = None
             except InputValidationError:
                 raise
             except ValueError:
@@ -677,7 +686,7 @@ def run_coarse_to_fine_bbox(
 
 
 __all__ = [
-    "CoarseToFineConfig", "CropWindow", "DEFAULT_IMAGE_MAX_PIXELS", "DEFAULT_MAX_FORWARD_PASSES",
+    "CoarseToFineConfig", "CropWindow", "DEFAULT_IMAGE_MAX_PIXELS", "DEFAULT_MAX_EXTRA_FORWARD_PASSES",
     "DEFAULT_PATCH_STRIDE", "ForwardPassBudget", "HIGHRES_IMAGE_MAX_PIXELS",
     "MAX_IMAGE_MAX_PIXELS", "MAX_VIEWPORT_TILES", "MIN_IMAGE_MAX_PIXELS", "ScanOverflowPolicy",
     "ViewportMode", "build_guided_viewport_tiles", "build_refinement_crop", "build_viewport_tiles",

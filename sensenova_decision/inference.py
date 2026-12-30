@@ -291,6 +291,11 @@ class Predictor:
                 raise InputValidationError("Invalid image data") from exc
             raise
 
+    def _invoke_model(self, question, criteria, budget: ForwardPassBudget) -> tuple[dict, int]:
+        toks = int(question.inputs["input_ids"].numel())
+        budget.record_tokens(toks)
+        return self.model(question, criteria), toks
+
     def _run_c2f_question(
         self, question, ctx, cfg: CoarseToFineConfig, budget: ForwardPassBudget
     ) -> dict:
@@ -306,16 +311,14 @@ class Predictor:
 
         def _single_pass(img_obj, px_budget):
             enc = self.processor.encode_bbox_for_image(prompt, img_obj, image_max_pixels=px_budget)
-            return self.model(enc, None), int(enc.inputs["input_ids"].numel())
+            return self._invoke_model(enc, None, budget)
 
         coarse_result = None
         if question is not None:
             if not budget.consume(is_question_base=True):
-                raise InputValidationError(f"Request exceeded max_forward_passes ({budget.limit})")
-            coarse_toks = int(question.inputs["input_ids"].numel())
-            coarse_ans = self.model(question, None)
-            budget.record_tokens(coarse_toks)
-            coarse_result = (coarse_ans, coarse_toks)
+                cap = budget.limit if budget.limit is not None else budget._effective_limit
+                raise InputValidationError(f"Request exceeded max_forward_passes ({cap})")
+            coarse_result = self._invoke_model(question, None, budget)
         img_proc = getattr(getattr(self.processor, "processor", None), "image_processor", None)
         stride = (
             int(img_proc.patch_size) * int(img_proc.merge_size)
@@ -379,7 +382,11 @@ class Predictor:
 
         with self._predict_lock:
             raw_qs = encode_payload.get("questions")
-            if isinstance(raw_qs, (dict, list)) and len(raw_qs) > self.max_forward_passes:
+            if (
+                self.max_forward_passes is not None
+                and isinstance(raw_qs, (dict, list))
+                and len(raw_qs) > self.max_forward_passes
+            ):
                 raise InputValidationError(
                     f"Request has {len(raw_qs)} questions, exceeding max_forward_passes ({self.max_forward_passes})"
                 )
@@ -408,12 +415,11 @@ class Predictor:
                     ans = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f, budget)
                 else:
                     if not budget.consume(is_question_base=True):
-                        raise InputValidationError(
-                            f"Request exceeded max_forward_passes ({budget.limit})"
-                        )
-                    q_tokens = int(question.inputs["input_ids"].numel())
-                    ans = self.model(question, encode_payload["questions"][qid].get("criteria"))
-                    budget.record_tokens(q_tokens)
+                        cap = budget.limit if budget.limit is not None else budget._effective_limit
+                        raise InputValidationError(f"Request exceeded max_forward_passes ({cap})")
+                    ans, _ = self._invoke_model(
+                        question, encode_payload["questions"][qid].get("criteria"), budget
+                    )
                 raw_answers[qid] = ans
             tokens = budget.input_tokens
             answers, profile_meta = self.calibrator.apply_answers_with_meta(

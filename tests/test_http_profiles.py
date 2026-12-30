@@ -73,7 +73,6 @@ class _DeterministicPredictorDouble:
     ):
         from sensenova_decision.coarse_to_fine import (
             DEFAULT_IMAGE_MAX_PIXELS,
-            DEFAULT_MAX_FORWARD_PASSES,
             parse_coarse_to_fine_config,
             validate_max_forward_passes,
         )
@@ -92,9 +91,7 @@ class _DeterministicPredictorDouble:
         self.coarse_to_fine = parse_coarse_to_fine_config(
             coarse_to_fine, default_coarse_max_pixels=self.image_max_pixels
         )
-        self.max_forward_passes = validate_max_forward_passes(
-            DEFAULT_MAX_FORWARD_PASSES if max_forward_passes is None else max_forward_passes
-        )
+        self.max_forward_passes = validate_max_forward_passes(max_forward_passes, allow_none=True)
         self.enable_profile_routes = enable_profile_routes
         self.allow_request_profile = allow_request_profile
         self.fixed_noul = fixed_noul
@@ -255,6 +252,10 @@ class _DeterministicPredictorDouble:
             resolved.effective_profile if profile is None else profile
         )
         native_req = normalize_request(encode_payload)
+        if self.max_forward_passes is not None and len(native_req["questions"]) > self.max_forward_passes:
+            raise InputValidationError(
+                f"Request has {len(native_req['questions'])} questions, exceeding max_forward_passes ({self.max_forward_passes})"
+            )
         has_image = bool(native_req.get("images")) or any(
             bool(q.get("images")) for q in native_req["questions"].values()
         )

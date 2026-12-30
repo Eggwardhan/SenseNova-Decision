@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from . import InputValidationError
+from . import ContextLengthError, InputValidationError
 from .coarse_to_fine import (
     MAX_IMAGE_MAX_PIXELS,
     MIN_IMAGE_MAX_PIXELS,
@@ -105,7 +105,7 @@ def prepare_images(processor, sources, settings, head, token_limit, *, image_max
         target = _image_size(image.size, stride, minimum, maximum)
         tokens += math.prod(target) // stride**2
         if tokens > token_limit:
-            raise InputValidationError(
+            raise ContextLengthError(
                 f"Images alone exceed the limit of {token_limit} tokens. Reduce image size or count."
             )
         images.append(image.resize(target, Image.Resampling.BICUBIC))

@@ -21,13 +21,14 @@ from examples import locate as locate_example
 import serve_sensenova_decision as server_mod
 from sensenova_decision import (
     CoarseToFineConfig,
+    ContextLengthError,
     CropWindow,
     DEFAULT_IMAGE_MAX_PIXELS,
     HIGHRES_IMAGE_MAX_PIXELS,
     InputValidationError,
 )
 from sensenova_decision.coarse_to_fine import (
-    DEFAULT_MAX_FORWARD_PASSES,
+    DEFAULT_MAX_EXTRA_FORWARD_PASSES,
     ForwardPassBudget,
     MIN_IMAGE_MAX_PIXELS,
     build_guided_viewport_tiles,
@@ -319,10 +320,19 @@ class CoarseToFineCoreTests(unittest.TestCase):
                     self.assertGreaterEqual(min(w, h), 32)
                     self.assertLessEqual(w * h, maximum)
 
-        # ForwardPassBudget validation and multi-question reservation
+        # ForwardPassBudget validation, default base-pass preservation, and explicit hard cap
         for bad in (0, -1, True, "4"):
             with self.subTest(bad=bad), self.assertRaises(InputValidationError):
                 validate_max_forward_passes(bad)
+        b_default = ForwardPassBudget(None, total_questions=17)
+        self.assertIsNone(b_default.limit)
+        self.assertEqual(b_default.extra_remaining, DEFAULT_MAX_EXTRA_FORWARD_PASSES)
+        for _ in range(17):
+            self.assertTrue(b_default.consume(is_question_base=True))
+        for _ in range(DEFAULT_MAX_EXTRA_FORWARD_PASSES):
+            self.assertTrue(b_default.consume(is_question_base=False))
+        self.assertFalse(b_default.consume(is_question_base=False))
+
         with self.assertRaises(InputValidationError):
             ForwardPassBudget(2, total_questions=3)
         b = ForwardPassBudget(3, total_questions=2)
@@ -378,7 +388,7 @@ class CLIAndOpenAPITests(unittest.TestCase):
 
 @unittest.skipUnless(PYTORCH_AVAILABLE, "Requires Safetensors inference dependencies")
 class EndToEndProcessorAndHTTPTests(unittest.TestCase):
-    def _build_processor(self):
+    def _build_processor(self, *, max_ctx: int = 16384):
         from tokenizers import Tokenizer, models, pre_tokenizers
         from transformers import PreTrainedTokenizerFast, Qwen2VLImageProcessor, Qwen3VLVideoProcessor
         from sensenova_decision.processing import DecisionProcessor
@@ -389,7 +399,7 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
         backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
         tok = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]", extra_special_tokens=tokens[-3:])
         proc = SimpleNamespace(tokenizer=tok, image_processor=Qwen2VLImageProcessor(patch_size=16), video_processor=Qwen3VLVideoProcessor(patch_size=16))
-        cfg = {"image_token_id": 8, "video_token_id": 9, "text_config": {"vocab_size": 16, "max_position_embeddings": 16384}}
+        cfg = {"image_token_id": 8, "video_token_id": 9, "text_config": {"vocab_size": 16, "max_position_embeddings": max_ctx}}
         head = {
             "num_classes": 6, "source_choice_ids": list(range(1, 7)), "image_max_pixels": DEFAULT_IMAGE_MAX_PIXELS,
             "bbox": {"markers": ["<|bbox_x1|>", "<|bbox_y1|>", "<|bbox_x2|>", "<|bbox_y2|>"], "marker_token_ids": [10, 11, 12, 13]},
@@ -578,6 +588,184 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
             p_cap.predict(too_many)
         self.assertEqual(len(rec.calls), 0)
 
+    def test_default_17_questions_failed_forward_tokens_and_refine_ctx_fallback(self):
+        import torch
+        from PIL import Image
+        from sensenova_decision.inference import Predictor
+
+        encoder = self._build_processor()
+        img_4k = Image.new("RGB", (3840, 2160), (15, 30, 45))
+        img_tall = Image.new("RGB", (1080, 3600), (20, 40, 60))
+
+        class _ScenarioModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.calls = []  # (kind, total_input_tokens)
+                self.fail_on_calls = {}  # 1-based call index -> Exception
+
+            def forward(self, question, criteria=None):
+                tot_toks = int(question.inputs["input_ids"].numel())
+                self.calls.append((question.kind, tot_toks))
+                err = self.fail_on_calls.get(len(self.calls))
+                if err is not None:
+                    raise err
+                if question.kind == "choice":
+                    keys = list(criteria)
+                    return {"type": "choice", "choice": keys[0], "probabilities": {k: 1.0 / len(keys) for k in keys}, "confidence": 0.7}
+                return _bbox_ans((0.45, 0.45, 0.48, 0.48), 0.70)
+
+        model = _ScenarioModel()
+        p_def = Predictor(model, encoder, fast_kernels=False, cuda_graph="off")
+        p_def_c2f = Predictor(model, encoder, fast_kernels=False, cuda_graph="off", coarse_to_fine=True)
+        self.assertIsNone(p_def.max_forward_passes)
+
+        # 1) Default mode preserves 1 base pass per question for 17 plain-text questions
+        plain_17 = {
+            "state": "Evaluate 17 plain-text items.",
+            "questions": {f"q{i}": {"type": "choice", "criteria": {"a": "A", "b": "B"}} for i in range(17)},
+        }
+        for pred in (p_def, p_def_c2f):
+            model.calls.clear()
+            out = pred.predict(plain_17)
+            self.assertEqual(len(out["answers"]), 17)
+            self.assertEqual(len(model.calls), 17)
+            self.assertEqual(out["usage"]["input_tokens"], sum(c[1] for c in model.calls))
+
+        # 2) Default mode caps optional refinement at DEFAULT_MAX_EXTRA_FORWARD_PASSES without dropping base passes
+        model.calls.clear()
+        bbox_20 = {
+            "state": "Find all 20 small targets.",
+            "images": [img_4k],
+            "questions": {f"q{i}": {"type": "bbox", "image": 0, "instructions": f"Target {i}"} for i in range(20)},
+            "coarse_to_fine": True,
+        }
+        out_20 = p_def.predict(bbox_20)
+        self.assertEqual(len(out_20["answers"]), 20)
+        self.assertEqual(len(model.calls), 20 + DEFAULT_MAX_EXTRA_FORWARD_PASSES)
+        self.assertEqual(out_20["usage"]["input_tokens"], sum(c[1] for c in model.calls))
+
+        # 3) Explicit server hard cap rejects 17 questions with zero model calls
+        p_cap16 = Predictor(model, encoder, fast_kernels=False, cuda_graph="off", max_forward_passes=16)
+        model.calls.clear()
+        with self.assertRaises(InputValidationError):
+            p_cap16.predict(plain_17)
+        self.assertEqual(len(model.calls), 0)
+
+        # 4) Failed forwards are accounted immediately before model(...) executes
+        # 4a) 4 non-finite scan tiles + 1 successful full-image fallback = all 5 forwards counted
+        model.calls.clear()
+        model.fail_on_calls = {i: ValueError("Non-finite localization prediction") for i in (1, 2, 3, 4)}
+        scan_req = {
+            "state": "Find on tall page.",
+            "images": [img_tall],
+            "questions": {"q": {"type": "bbox", "image": 0, "instructions": "Item"}},
+            "coarse_to_fine": {"enabled": True, "viewport_mode": "scan", "max_tiles": 4, "tile_overlap": 0.2},
+        }
+        out_scan = p_def.predict(scan_req)
+        self.assertEqual(len(model.calls), 5)
+        self.assertEqual(out_scan["usage"]["input_tokens"], sum(c[1] for c in model.calls))
+
+        # 4b) Non-finite stage-2 refinement keeps coarse result AND counts failed refinement tokens
+        model.calls.clear()
+        model.fail_on_calls = {2: ValueError("Non-finite localization prediction")}
+        refine_req = {
+            "state": "Find small target.",
+            "images": [img_4k],
+            "questions": {"q": {"type": "bbox", "image": 0, "instructions": "Target"}},
+            "coarse_to_fine": True,
+        }
+        out_ref_fail = p_def.predict(refine_req)
+        self.assertEqual(len(model.calls), 2)
+        self.assertAlmostEqual(out_ref_fail["answers"]["q"]["bbox"]["x1"], 0.45, places=6)
+        self.assertEqual(out_ref_fail["usage"]["input_tokens"], sum(c[1] for c in model.calls))
+
+        # 4c) Raising model call inside _invoke_model still records its tokens before propagating
+        model.calls.clear()
+        model.fail_on_calls = {1: RuntimeError("unexpected model failure")}
+        q_enc = next(iter(encoder.encode(plain_17)))[1]
+        b_err = ForwardPassBudget(None, total_questions=1)
+        with self.assertRaises(RuntimeError):
+            p_def._invoke_model(q_enc, {"a": "A", "b": "B"}, b_err)
+        self.assertEqual(b_err.input_tokens, int(q_enc.inputs["input_ids"].numel()))
+        model.fail_on_calls.clear()
+
+        # 5) Optional refinement crop exceeding context keeps coarse result & subsequent questions run
+        # 5a) Overflow in prepare_images (1.0M coarse & q_after fit; 3.28M guided tile overflows prepare_images)
+        # 5b) Overflow in _check_length (tile image tokens <= max_ctx < prompt + tile image tokens)
+        img_wide_tall = Image.new("RGB", (1600, 4800), (20, 40, 60))
+        ctx_preview = {}
+        next(encoder.encode(
+            {"state": "Inspect.", "images": [img_wide_tall], "questions": {"q_bbox": {"type": "bbox", "image": 0, "instructions": "Small icon"}}},
+            _bbox_contexts=ctx_preview,
+            _defer_bbox=True,
+        ))
+        guided_win = build_guided_viewport_tiles(
+            1600,
+            4800,
+            (0.45, 0.45, 0.48, 0.48),
+            CoarseToFineConfig(enabled=True, viewport_mode="guided", coarse_max_pixels=1_000_000, refine_max_pixels=HIGHRES_IMAGE_MAX_PIXELS),
+        )[0]
+        crop_preview = encoder.encode_bbox_for_image(
+            ctx_preview["q_bbox"][0], guided_win.crop_image(img_wide_tall), image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS
+        )
+        crop_img_toks = int(crop_preview.inputs["mm_token_type_ids"].sum())
+        crop_tot_toks = int(crop_preview.inputs["input_ids"].numel())
+        self.assertGreater(crop_img_toks, 1500)
+        self.assertGreater(crop_tot_toks, crop_img_toks + 1)
+        for max_ctx, expected_msg in ((1500, "Images alone exceed"), (crop_img_toks + 1, "Input has")):
+            with self.subTest(max_ctx=max_ctx):
+                enc_tight = self._build_processor(max_ctx=max_ctx)
+                with self.assertRaisesRegex(ContextLengthError, expected_msg):
+                    enc_tight.encode_bbox_for_image(
+                        ctx_preview["q_bbox"][0], guided_win.crop_image(img_wide_tall), image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS
+                    )
+                p_tight = Predictor(model, enc_tight, fast_kernels=False, cuda_graph="off", image_max_pixels=1_000_000)
+                model.calls.clear()
+                mixed_overflow = {
+                    "state": "Inspect.",
+                    "images": [img_wide_tall],
+                    "questions": {
+                        "q_bbox": {"type": "bbox", "image": 0, "instructions": "Small icon"},
+                        "q_after": {"type": "choice", "criteria": {"yes": "Yes", "no": "No"}},
+                    },
+                    "coarse_to_fine": {
+                        "enabled": True,
+                        "viewport_mode": "guided",
+                        "coarse_max_pixels": 1_000_000,
+                        "refine_max_pixels": HIGHRES_IMAGE_MAX_PIXELS,
+                    },
+                }
+                out_ov = p_tight.predict(mixed_overflow)
+                self.assertEqual(set(out_ov["answers"]), {"q_bbox", "q_after"})
+                self.assertAlmostEqual(out_ov["answers"]["q_bbox"]["bbox"]["x1"], 0.45, places=6)
+                self.assertEqual(out_ov["answers"]["q_after"]["choice"], "yes")
+                self.assertEqual(len(model.calls), 2)  # coarse bbox + q_after; overflowed crop never hit model
+                self.assertEqual(out_ov["usage"]["input_tokens"], sum(c[1] for c in model.calls))
+
+        # 5c) Scan tile context overflow falls back cleanly to whole image at coarse_max_pixels
+        enc_scan_tight = self._build_processor(max_ctx=1500)
+        p_scan_tight = Predictor(model, enc_scan_tight, fast_kernels=False, cuda_graph="off", image_max_pixels=1_000_000)
+        model.calls.clear()
+        out_scan_ov = p_scan_tight.predict(
+            {
+                "state": "Find on tall page.",
+                "images": [img_wide_tall],
+                "questions": {"q": {"type": "bbox", "image": 0, "instructions": "Item"}},
+                "coarse_to_fine": {
+                    "enabled": True,
+                    "viewport_mode": "scan",
+                    "coarse_max_pixels": 1_000_000,
+                    "refine_max_pixels": HIGHRES_IMAGE_MAX_PIXELS,
+                    "max_tiles": 4,
+                    "tile_overlap": 0.2,
+                },
+            }
+        )
+        self.assertAlmostEqual(out_scan_ov["answers"]["q"]["bbox"]["x1"], 0.45, places=6)
+        self.assertEqual(len(model.calls), 1)
+        self.assertEqual(out_scan_ov["usage"]["input_tokens"], model.calls[0][1])
+
     def test_cli_and_http_loopback_200_and_400(self):
         import inference as cli_mod
         from tests.test_http_profiles import _running_safetensors_http_server
@@ -586,6 +774,17 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
             ["--image-max-pixels", str(HIGHRES_IMAGE_MAX_PIXELS), "--coarse-to-fine", "--max-forward-passes", "12"]
         )
         self.assertEqual((args.image_max_pixels, args.coarse_to_fine, args.max_forward_passes), (HIGHRES_IMAGE_MAX_PIXELS, True, 12))
+
+        plain_17 = {
+            "state": "Check 17 questions.",
+            "questions": {f"q{i}": {"type": "choice", "criteria": {"a": "A", "b": "B"}} for i in range(17)},
+        }
+        with _running_safetensors_http_server([]) as (url_def, _, _):
+            health_def = json.loads(urlrequest.urlopen(f"{url_def}/health").read())
+            self.assertIsNone(health_def["max_forward_passes"])
+            req17 = urlrequest.Request(f"{url_def}/v1/decisions", data=json.dumps(plain_17).encode(), headers={"Content-Type": "application/json"})
+            resp17 = json.loads(urlrequest.urlopen(req17).read())
+            self.assertEqual(len(resp17["answers"]), 17)
 
         png_url = f"data:image/png;base64,{TINY_PNG_B64}"
         with _running_safetensors_http_server(
@@ -604,6 +803,12 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
                 req = urlrequest.Request(f"{url}/v1/decisions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json", **hdrs})
                 resp = json.loads(urlrequest.urlopen(req).read())
                 self.assertEqual(resp["answers"]["o"]["type"], expected_type)
+
+            # Explicit server hard cap rejects 17 questions with HTTP 400
+            over_cap = urlrequest.Request(f"{url}/v1/decisions", data=json.dumps(plain_17).encode(), headers={"Content-Type": "application/json"})
+            with self.assertRaises(urlerror.HTTPError) as cap_err:
+                urlrequest.urlopen(over_cap)
+            self.assertEqual(cap_err.exception.code, 400)
 
             bad = urlrequest.Request(f"{url}/v1/decisions", data=json.dumps({"state": "x", "questions": {"q": {"type": "noul", "instructions": "y"}}, "image_max_pixels": 99_999_999}).encode(), headers={"Content-Type": "application/json"})
             with self.assertRaises(urlerror.HTTPError) as err:

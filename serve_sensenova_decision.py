@@ -39,7 +39,7 @@ from sensenova_decision.calibration import (
 )
 from sensenova_decision.coarse_to_fine import (
     DEFAULT_IMAGE_MAX_PIXELS,
-    DEFAULT_MAX_FORWARD_PASSES,
+    DEFAULT_MAX_EXTRA_FORWARD_PASSES,
     HIGHRES_IMAGE_MAX_PIXELS,
     parse_coarse_to_fine_config,
     validate_c2f_compatibility,
@@ -697,9 +697,7 @@ class SafetensorsWorker(Backend):
                     ).to_dict(),
                 )
             ),
-            "max_forward_passes": runtime.get(
-                "max_forward_passes", self.max_forward_passes or DEFAULT_MAX_FORWARD_PASSES
-            ),
+            "max_forward_passes": runtime.get("max_forward_passes", self.max_forward_passes),
         }
 
     def warmup(self):
@@ -1203,7 +1201,10 @@ def parse_args(argv=None):
         "--max-forward-passes",
         type=int,
         default=None,
-        help=f"Maximum forward passes per request across all questions, tiles and fallbacks (default: {DEFAULT_MAX_FORWARD_PASSES})",
+        help=(
+            "Optional hard cap on total forward passes per request across all questions, tiles and "
+            f"fallbacks (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
+        ),
     )
     parser.add_argument("--media-root", type=Path, help="Restrict server-side media paths to this directory")
     parser.add_argument("--max-request-mib", type=int, default=256)

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import torch
 from PIL import Image
 
-from . import InputValidationError
+from . import ContextLengthError, InputValidationError
 from .coarse_to_fine import validate_image_max_pixels
 from .hub import resolve_media
 from .structured import image_reference, is_structured, normalize_request, question_map
@@ -159,7 +159,7 @@ def _check_length(length, task_limit, max_ctx):
                 f"Shorten the input or set SENSENOVA_DECISION_MAX_CTX={length} "
                 f"before loading the model if memory permits (task maximum {task_limit})."
             )
-        raise InputValidationError(f"Input has {length} tokens, exceeding the limit of {limit}. {hint}")
+        raise ContextLengthError(f"Input has {length} tokens, exceeding the limit of {limit}. {hint}")
 
 
 def _expand_image_tokens(ids, token, lengths, limit, max_ctx):

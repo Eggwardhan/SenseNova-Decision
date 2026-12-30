@@ -301,7 +301,7 @@ def schemas(
             "readout_precision": mapping(precision_entry),
             "image_max_pixels": px_budget,
             "coarse_to_fine": ref("CoarseToFineConfig"),
-            "max_forward_passes": {"type": "integer", "minimum": 1, "default": 16},
+            "max_forward_passes": {"type": ["integer", "null"], "minimum": 1, "default": None},
         },
     }
     health_unavailable = {

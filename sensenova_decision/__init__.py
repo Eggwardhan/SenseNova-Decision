@@ -2,6 +2,7 @@
 
 __all__ = [
     "CoarseToFineConfig",
+    "ContextLengthError",
     "CropWindow",
     "DEFAULT_IMAGE_MAX_PIXELS",
     "DeviceUnavailableError",
@@ -24,6 +25,10 @@ class DeviceUnavailableError(RuntimeError):
 
 class InputValidationError(ValueError):
     """Client request schema, route, profile, or media validation error (maps to HTTP 400)."""
+
+
+class ContextLengthError(InputValidationError):
+    """Encoded prompt and media exceed the active context window limit."""
 
 
 class UnrecoverableDeviceError(RuntimeError):
