@@ -63,17 +63,32 @@ class _DeterministicPredictorDouble:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        image_max_pixels=None,
+        coarse_to_fine=None,
         fixed_noul=0.5,
         fixed_box_conf=0.75,
         sleep_s=0.0,
         raise_in_predict=None,
     ):
+        from sensenova_decision.coarse_to_fine import (
+            DEFAULT_IMAGE_MAX_PIXELS,
+            parse_coarse_to_fine_config,
+        )
+
         self.profile = profile
         self.fast_kernels = fast_kernels
         self.cuda_graph_mode = cuda_graph
         self.configured_cuda_graph_mode = configured_cuda_graph or cuda_graph
         self.defer_warmup = defer_warmup
         self.base_model = base_model
+        self.image_max_pixels = (
+            int(image_max_pixels)
+            if isinstance(image_max_pixels, int) and not isinstance(image_max_pixels, bool)
+            else DEFAULT_IMAGE_MAX_PIXELS
+        )
+        self.coarse_to_fine = parse_coarse_to_fine_config(
+            coarse_to_fine, default_coarse_max_pixels=self.image_max_pixels
+        )
         self.enable_profile_routes = enable_profile_routes
         self.allow_request_profile = allow_request_profile
         self.fixed_noul = fixed_noul
@@ -148,6 +163,8 @@ class _DeterministicPredictorDouble:
             },
             "fp32_heads": {h: "torch.float32" for h in heads},
             "readout_precision": {h: dict(precision_entry) for h in heads},
+            "image_max_pixels": self.image_max_pixels,
+            "coarse_to_fine": self.coarse_to_fine.to_dict(),
         }
 
     def close(self):

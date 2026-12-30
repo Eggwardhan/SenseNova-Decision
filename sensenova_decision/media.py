@@ -15,6 +15,11 @@ import torch
 from PIL import Image
 
 from . import InputValidationError
+from .coarse_to_fine import (
+    MAX_IMAGE_MAX_PIXELS,
+    MIN_IMAGE_MAX_PIXELS,
+    validate_image_max_pixels,
+)
 
 
 def _source(value, kind):
@@ -88,10 +93,21 @@ def _image_size(size, stride, minimum, maximum):
     return snap(math.sqrt(target / math.prod(size)), quantize)
 
 
-def prepare_images(processor, sources, settings, head, token_limit):
+def prepare_images(processor, sources, settings, head, token_limit, *, image_max_pixels=None):
     stride = processor.patch_size * processor.merge_size
     minimum = settings["image_min_tokens"] * stride**2
-    maximum = head["image_max_pixels"]
+    if image_max_pixels is not None:
+        maximum = validate_image_max_pixels(
+            image_max_pixels,
+            min_pixels=max(minimum, MIN_IMAGE_MAX_PIXELS),
+            max_pixels=MAX_IMAGE_MAX_PIXELS,
+        )
+    else:
+        maximum = head["image_max_pixels"]
+        if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < minimum:
+            raise InputValidationError(
+                f"image_max_pixels must be an integer >= {minimum}, got {maximum!r}"
+            )
     images = []
     tokens = 0
     for source in sources:

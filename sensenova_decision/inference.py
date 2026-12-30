@@ -18,6 +18,19 @@ from .calibration import (
     normalize_profile,
     resolve_profile_and_route,
 )
+from .coarse_to_fine import (
+    CoarseToFineConfig,
+    load_checkpoint_image_max_pixels,
+    parse_coarse_to_fine_config,
+    resolve_predictor_defaults,
+    resolve_request_options,
+    run_coarse_to_fine_bbox,
+    should_trigger_viewport_tiling,
+    validate_c2f_compatibility,
+    validate_image_max_pixels,
+)
+from .media import _image as _decode_rgb_image
+from .processing import DecisionProcessor, _structured_image
 from .fast_runtime import (
     BucketedCUDAGraphRunner,
     WARMUP_GRAPH_BUCKETS,
@@ -33,7 +46,6 @@ from .fast_runtime import (
     uninstall_fast_prefill,
 )
 from .model import DecisionModel
-from .processing import DecisionProcessor
 from .structured import MODEL, format_response
 
 
@@ -136,6 +148,8 @@ class Predictor:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        image_max_pixels=None,
+        coarse_to_fine=None,
     ):
         self.model = model
         self.processor = processor
@@ -145,6 +159,9 @@ class Predictor:
         self.base_model = str(base_model)
         self.enable_profile_routes = bool(enable_profile_routes)
         self.allow_request_profile = bool(allow_request_profile)
+        self.image_max_pixels, self.coarse_to_fine = resolve_predictor_defaults(
+            self.processor, image_max_pixels, coarse_to_fine
+        )
         self.fast_kernels = bool(fast_kernels)
         raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
         self.configured_cuda_graph_mode = resolve_cuda_graph_mode(raw_configured_graph, env={})
@@ -240,6 +257,8 @@ class Predictor:
             ),
             "fp32_heads": dict(self.fp32_heads),
             "readout_precision": {k: dict(v) for k, v in self.readout_precision.items()},
+            "image_max_pixels": self.image_max_pixels,
+            "coarse_to_fine": self.coarse_to_fine.to_dict(),
         }
 
     def close(self) -> None:
@@ -253,6 +272,36 @@ class Predictor:
             if getattr(self, "model", None) is not None:
                 self.model._graph_runner = None
 
+    def _encode_checked(self, payload, **kwargs):
+        try:
+            return list(self.processor.encode(payload, **kwargs))
+        except InputValidationError:
+            raise
+        except OSError as exc:
+            if type(exc).__name__ == "UnidentifiedImageError":
+                raise InputValidationError("Invalid image data") from exc
+            raise
+
+    def _run_c2f_question(self, question, ctx, cfg: CoarseToFineConfig) -> tuple[dict, int]:
+        prompt, source, is_struct = ctx
+        try:
+            pil_img = _decode_rgb_image(_structured_image(source) if is_struct else source)
+        except InputValidationError:
+            raise
+        except OSError as exc:
+            if type(exc).__name__ == "UnidentifiedImageError":
+                raise InputValidationError("Invalid image data") from exc
+            raise
+
+        def _single_pass(img_obj, px_budget):
+            enc = self.processor.encode_bbox_for_image(prompt, img_obj, image_max_pixels=px_budget)
+            return self.model(enc, None), int(enc.inputs["input_ids"].numel())
+
+        coarse_result = None
+        if question is not None and not (cfg.viewport_mode == "scan" and should_trigger_viewport_tiling(*pil_img.size, cfg)):
+            coarse_result = (self.model(question, None), int(question.inputs["input_ids"].numel()))
+        return run_coarse_to_fine_bbox(pil_img, _single_pass, cfg, coarse_result=coarse_result)
+
     @torch.inference_mode()
     @_memory_hint(loading=False)
     def predict_with_meta(
@@ -261,11 +310,21 @@ class Predictor:
         *,
         profile: str | None = None,
         resolved: ResolvedRoute | None = None,
+        image_max_pixels: int | None = None,
+        coarse_to_fine: bool | dict | CoarseToFineConfig | None = None,
     ) -> tuple[dict, dict]:
         """Run inference and atomically return ``(formatted_response, profile_meta)`` from one snapshot."""
+        if not isinstance(payload, dict):
+            raise TypeError("Expected a JSON object with state and questions")
+        clean_payload, req_px, eff_c2f, explicit_c2f = resolve_request_options(
+            payload,
+            default_c2f=self.coarse_to_fine,
+            image_max_pixels=image_max_pixels,
+            coarse_to_fine=coarse_to_fine,
+        )
         if resolved is None:
             resolved = resolve_profile_and_route(
-                payload,
+                clean_payload,
                 base_model=self.base_model,
                 default_profile=self.profile,
                 enable_profile_routes=self.enable_profile_routes,
@@ -275,9 +334,9 @@ class Predictor:
             )
             encode_payload = resolved.clean_payload
         else:
-            if not isinstance(payload, dict):
-                raise TypeError("Expected a JSON object with state and questions")
-            encode_payload = payload
+            encode_payload = clean_payload
+        if eff_c2f.enabled and explicit_c2f:
+            validate_c2f_compatibility(encode_payload)
 
         effective_profile = (
             resolved.effective_profile
@@ -287,22 +346,28 @@ class Predictor:
         assert effective_profile is not None
 
         with self._predict_lock:
-            try:
-                encoded_questions = list(self.processor.encode(encode_payload))
-            except InputValidationError:
-                raise
-            except OSError as exc:
-                if type(exc).__name__ == "UnidentifiedImageError":
-                    raise InputValidationError("Invalid image data") from exc
-                raise
+            bbox_contexts = {} if eff_c2f.enabled else None
+            encode_kwargs = {}
+            if eff_c2f.enabled:
+                encode_kwargs.update(
+                    image_max_pixels=eff_c2f.coarse_max_pixels,
+                    _bbox_contexts=bbox_contexts,
+                    _defer_bbox=(eff_c2f.viewport_mode == "scan"),
+                )
+            elif req_px is not None:
+                encode_kwargs["image_max_pixels"] = req_px
+            encoded_questions = self._encode_checked(encode_payload, **encode_kwargs)
 
             raw_answers = {}
             tokens = 0
             for qid, question in encoded_questions:
-                tokens += question.inputs["input_ids"].numel()
-                raw_answers[qid] = self.model(
-                    question, encode_payload["questions"][qid].get("criteria")
-                )
+                if bbox_contexts is not None and qid in bbox_contexts:
+                    ans, q_tokens = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f)
+                else:
+                    q_tokens = int(question.inputs["input_ids"].numel())
+                    ans = self.model(question, encode_payload["questions"][qid].get("criteria"))
+                tokens += q_tokens
+                raw_answers[qid] = ans
             answers, profile_meta = self.calibrator.apply_answers_with_meta(
                 raw_answers, profile=effective_profile
             )
@@ -324,11 +389,17 @@ class Predictor:
         *,
         profile: str | None = None,
         include_profile_meta: bool = False,
+        image_max_pixels: int | None = None,
+        coarse_to_fine: bool | dict | CoarseToFineConfig | None = None,
         _resolved: ResolvedRoute | None = None,
     ) -> dict:
         """Return one structured or native answer per question, preserving input order."""
         formatted, profile_meta = self.predict_with_meta(
-            payload, profile=profile, resolved=_resolved
+            payload,
+            profile=profile,
+            resolved=_resolved,
+            image_max_pixels=image_max_pixels,
+            coarse_to_fine=coarse_to_fine,
         )
         if include_profile_meta:
             formatted = dict(formatted)
@@ -353,6 +424,8 @@ def load_model(
     config_path=None,
     settings_overrides=None,
     calibrator=None,
+    image_max_pixels=None,
+    coarse_to_fine=None,
 ) -> Predictor:
     """Load a local model.safetensors file or a directory containing it."""
     path = Path(model_path).expanduser()
@@ -361,12 +434,21 @@ def load_model(
     if not path.is_file() or path.suffix != ".safetensors":
         raise FileNotFoundError(f"Expected a local .safetensors file at {path}")
     target_device = _device(device)
-    config = json.loads(Path(__file__).with_name("config.json").read_text(encoding="utf-8"))
-    backbone, head = config["backbone"], config["head"]
+    bundled = Path(__file__).with_name("config.json")
+    config = json.loads(bundled.read_text(encoding="utf-8"))
+    backbone, head = config["backbone"], dict(config["head"])
+    override_px = validate_image_max_pixels(image_max_pixels, allow_none=True)
+    if override_px is None:
+        override_px = load_checkpoint_image_max_pixels(path.parent, bundled)
+    if override_px is not None:
+        head["image_max_pixels"] = override_px
+    parse_coarse_to_fine_config(coarse_to_fine)
     processor = AutoProcessor.from_pretrained(
         _processor_path(path.parent, processor_path), local_files_only=True, trust_remote_code=False
     )
-    encoder = DecisionProcessor(processor, backbone, config["codes"], config["settings"], head)
+    encoder = DecisionProcessor(
+        processor, backbone, config["codes"], config["settings"], head, image_max_pixels=override_px
+    )
 
     with no_init_weights():
         model = DecisionModel(backbone, head)
@@ -396,4 +478,6 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        image_max_pixels=override_px,
+        coarse_to_fine=coarse_to_fine,
     )

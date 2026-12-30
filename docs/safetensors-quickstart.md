@@ -198,3 +198,45 @@ curl -i -sS -H 'Content-Type: application/json' \
   --data '{"model":"SenseNova-Decision-raw","profile":"decisive","state":"The parcel was not loaded.","questions":{"loaded":{"type":"noul","instructions":"Was the parcel loaded?"}}}' \
   http://127.0.0.1:18777/v1/decisions
 ```
+
+## 4. High-Resolution (`3.28M`) and Opt-In Coarse-to-Fine (`coarse_to_fine`) Localization
+
+By default, SenseNova-Decision preserves `image_max_pixels = 1638400` (`1.64M`) and single-pass inference for full backwards compatibility. For high-resolution screens, dense UIs, or tall scrollable pages, you can opt in to:
+
+- **High-resolution input (`image_max_pixels` up to `3276800` / `3.28M`)**: configurable via checkpoint `config.json`, Python `load_model(..., image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)`, CLI `--image-max-pixels 3276800`, or per-request JSON `"image_max_pixels": 3276800`. Note that Structured JSON assets enforce a `1568 px` per-side cap, so use the native `images` format for 4K / `3.28M` inputs.
+- **Coarse-to-Fine (`coarse_to_fine`) refinement & adaptive viewport tiling**: opt-in two-stage localization for single-image `bbox` / `box` questions. Stage 1 runs a coarse pass; if the image exceeds `trigger_min_image_pixels` and the predicted box is small or low-confidence, Stage 2 crops a native-resolution window (`<= refine_max_pixels`, zero secondary downsampling), refines the box, and maps coordinates back to full-image normalized `[0, 1]` coordinates with confidence gating. Tall images route to native-resolution overlapping viewport tiles (`viewport_mode="guided"` or `"scan"`).
+
+```python
+import json
+from pathlib import Path
+
+from sensenova_decision import load_model
+from sensenova_decision.coarse_to_fine import CoarseToFineConfig, HIGHRES_IMAGE_MAX_PIXELS
+
+payload = json.loads(Path("examples/en/image.json").read_text(encoding="utf-8"))
+predictor = load_model(
+    "./models/SenseNova-Decision-4B",
+    image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
+    coarse_to_fine=CoarseToFineConfig(
+        enabled=True,
+        coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
+        refine_max_pixels=1_638_400,
+    ),
+)
+result = predictor.predict(payload)
+print(result["answers"])
+```
+
+CLI and HTTP examples:
+
+```bash
+# Build a high-resolution C2F localization request and run locally via CLI
+python examples/locate.py --image photo.png --image-max-pixels 3276800 --coarse-to-fine "Submit button" \
+  | python inference.py --model ./models/SenseNova-Decision-4B --input -
+
+# Or enable high-resolution + Coarse-to-Fine defaults on the Safetensors HTTP server
+python serve_sensenova_decision.py \
+  --safetensors ./models/SenseNova-Decision-4B \
+  --image-max-pixels 3276800 \
+  --coarse-to-fine
+```

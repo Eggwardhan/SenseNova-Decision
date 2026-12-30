@@ -1,7 +1,11 @@
 """Run SenseNova-Decision-4B using the released Safetensors weights."""
 
 __all__ = [
+    "CoarseToFineConfig",
+    "CropWindow",
+    "DEFAULT_IMAGE_MAX_PIXELS",
     "DeviceUnavailableError",
+    "HIGHRES_IMAGE_MAX_PIXELS",
     "InferenceMemoryError",
     "InputValidationError",
     "UnrecoverableDeviceError",
@@ -70,6 +74,8 @@ def load_model(
     config_path=None,
     settings_overrides=None,
     calibrator=None,
+    image_max_pixels=None,
+    coarse_to_fine=None,
 ):
     """Load local weights. Import the PyTorch runtime only for inference."""
     from .inference import load_model as load
@@ -89,4 +95,14 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        image_max_pixels=image_max_pixels,
+        coarse_to_fine=coarse_to_fine,
     )
+
+
+from .coarse_to_fine import (  # noqa: E402
+    CoarseToFineConfig,
+    CropWindow,
+    DEFAULT_IMAGE_MAX_PIXELS,
+    HIGHRES_IMAGE_MAX_PIXELS,
+)

@@ -37,6 +37,13 @@ from sensenova_decision.calibration import (
     normalize_profile,
     resolve_profile_and_route,
 )
+from sensenova_decision.coarse_to_fine import (
+    DEFAULT_IMAGE_MAX_PIXELS,
+    HIGHRES_IMAGE_MAX_PIXELS,
+    parse_coarse_to_fine_config,
+    validate_c2f_compatibility,
+    validate_image_max_pixels,
+)
 from sensenova_decision.fast_runtime.constants import (
     WARMUP_GRAPH_BUCKETS,
     resolve_cuda_graph_mode,
@@ -346,6 +353,12 @@ def normalize(payload, parts, legacy=False, media_root=None, limit=256 << 20):
     if videos or "videos" in payload:
         request["videos"] = [video_input(local_media(item, "video", media_root, limit), parts)
                              for item in videos]
+    if "image_max_pixels" in payload:
+        request["image_max_pixels"] = validate_image_max_pixels(payload["image_max_pixels"])
+    if "coarse_to_fine" in payload:
+        if parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+            validate_c2f_compatibility(request)
+        request["coarse_to_fine"] = payload["coarse_to_fine"]
     return request, shorthand, box_ids
 
 
@@ -353,6 +366,10 @@ def structured_request(payload, parts):
     """Resolve uploads once. The inference backend binds image references per question."""
     if any(k in payload for k in ("images", "image", "videos")):
         raise ValueError("Use assets or native media separately.")
+    if "image_max_pixels" in payload:
+        validate_image_max_pixels(payload["image_max_pixels"])
+    if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+        validate_c2f_compatibility(payload)
     if "assets" not in payload:
         if parts:
             raise ValueError("Unexpected multipart file")
@@ -475,6 +492,8 @@ class Backend:
             if resolved is None:
                 resolved = self.resolve_route(payload)
             clean_payload = resolved.clean_payload
+            if clean_payload.keys() & {"image_max_pixels", "coarse_to_fine"}:
+                raise InputValidationError("image_max_pixels and coarse_to_fine require the --safetensors backend")
             structured = is_http_structured_request(clean_payload, legacy=legacy)
             if structured:
                 request = structured_request(clean_payload, parts)
@@ -533,6 +552,8 @@ class SafetensorsWorker(Backend):
         self.fast_kernels = not bool(getattr(args, "no_fast_kernels", False))
         self.enable_profile_routes = bool(getattr(args, "enable_profile_routes", False))
         self.allow_request_profile = bool(getattr(args, "allow_request_profile", False))
+        self.image_max_pixels = validate_image_max_pixels(getattr(args, "image_max_pixels", None), allow_none=True)
+        self.coarse_to_fine_enabled = bool(getattr(args, "coarse_to_fine", False))
         self.primary_model = getattr(args, "model_name", MODEL) or MODEL
         self.name = self.primary_model
 
@@ -599,6 +620,8 @@ class SafetensorsWorker(Backend):
             enable_profile_routes=self.enable_profile_routes,
             allow_request_profile=self.allow_request_profile,
             calibrator=shared_calibrator,
+            image_max_pixels=self.image_max_pixels,
+            coarse_to_fine=self.coarse_to_fine_enabled,
         )
         status_fn = getattr(loaded, "runtime_status", None)
         if callable(status_fn):
@@ -658,6 +681,16 @@ class SafetensorsWorker(Backend):
             "cuda_graph": cuda_graph_info,
             "fp32_heads": dict(runtime.get("fp32_heads", {})),
             "readout_precision": dict(runtime.get("readout_precision", {})),
+            "image_max_pixels": runtime.get("image_max_pixels", self.image_max_pixels or DEFAULT_IMAGE_MAX_PIXELS),
+            "coarse_to_fine": dict(
+                runtime.get(
+                    "coarse_to_fine",
+                    parse_coarse_to_fine_config(
+                        self.coarse_to_fine_enabled,
+                        default_coarse_max_pixels=self.image_max_pixels or DEFAULT_IMAGE_MAX_PIXELS,
+                    ).to_dict(),
+                )
+            ),
         }
 
     def warmup(self):
@@ -1146,6 +1179,17 @@ def parse_args(argv=None):
         action="store_true",
         help="Allow per-request 'profile' field override on Safetensors HTTP endpoints",
     )
+    parser.add_argument(
+        "--image-max-pixels",
+        type=int,
+        default=None,
+        help=f"Safetensors default image pixel budget (default: {DEFAULT_IMAGE_MAX_PIXELS}; up to {HIGHRES_IMAGE_MAX_PIXELS})",
+    )
+    parser.add_argument(
+        "--coarse-to-fine",
+        action="store_true",
+        help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling by default",
+    )
     parser.add_argument("--media-root", type=Path, help="Restrict server-side media paths to this directory")
     parser.add_argument("--max-request-mib", type=int, default=256)
     parser.add_argument("--max-inflight", type=int, default=64)
@@ -1166,12 +1210,20 @@ def parse_args(argv=None):
         or args.enable_profile_routes
         or args.no_fast_kernels
         or args.allow_request_profile
+        or args.image_max_pixels is not None
+        or args.coarse_to_fine
         or args.model_name != MODEL
     ):
         parser.error(
             "--profile, --enable-profile-routes, --cuda-graph, --no-fast-kernels, "
-            "--allow-request-profile and non-default --model-name require --safetensors"
+            "--allow-request-profile, --image-max-pixels, --coarse-to-fine "
+            "and non-default --model-name require --safetensors"
         )
+    if args.image_max_pixels is not None:
+        try:
+            validate_image_max_pixels(args.image_max_pixels)
+        except ValueError as error:
+            parser.error(str(error))
     if not 0 <= args.port <= 65535 or args.max_request_mib < 1 or args.max_inflight < 1:
         parser.error("Expected a valid port and positive request limits")
     if args.media_root:

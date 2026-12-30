@@ -117,7 +117,7 @@ For a `bbox` task, provide one image, set `"image": 0` and describe the target i
 
 The image origin is at the top left. The points `(x1, y1)` and `(x2, y2)` mark the top-left and bottom-right corners of the box. Multiply each x value by the image width and each y value by the image height to obtain pixel coordinates.
 
-Use [locate.py](../../examples/locate.py) to build a localization request from a PNG or JPEG file. Read the result from `answers.object.bbox`.
+Use [locate.py](../../examples/locate.py) to build a localization request from a PNG or JPEG file. Read the result from `answers.object.bbox`. For high-resolution images or small targets on the Safetensors backend, you may also pass `--image-max-pixels 3276800` and `--coarse-to-fine` (or set `"image_max_pixels"` and `"coarse_to_fine"` in the request JSON); see [safetensors-quickstart.md](../safetensors-quickstart.md).
 
 **Linux and macOS**
 

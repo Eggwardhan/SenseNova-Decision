@@ -15,6 +15,13 @@ from sensenova_decision.calibration import (
     PROFILE_ALIASES,
     resolve_profile_and_route,
 )
+from sensenova_decision.coarse_to_fine import (
+    DEFAULT_IMAGE_MAX_PIXELS,
+    HIGHRES_IMAGE_MAX_PIXELS,
+    parse_coarse_to_fine_config,
+    validate_c2f_compatibility,
+    validate_image_max_pixels,
+)
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -46,6 +53,8 @@ class SenseNovaDecisionModel:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        image_max_pixels=None,
+        coarse_to_fine=None,
     ):
         if batch_token_budget is not None:
             import warnings
@@ -68,6 +77,8 @@ class SenseNovaDecisionModel:
             and config_path is None
             and settings_overrides is None
             and calibrator is None
+            and image_max_pixels is None
+            and coarse_to_fine is None
         ):
             self.native = _load_model(self.model_dir, device, processor_path)
         else:
@@ -86,18 +97,32 @@ class SenseNovaDecisionModel:
                 config_path=config_path,
                 settings_overrides=settings_overrides,
                 calibrator=calibrator,
+                image_max_pixels=image_max_pixels,
+                coarse_to_fine=coarse_to_fine,
             )
 
     @property
     def model(self):
         return self.native.model
 
-    def predict(self, payload, *, profile=None, include_profile_meta=False):
+    def predict(
+        self,
+        payload,
+        *,
+        profile=None,
+        include_profile_meta=False,
+        image_max_pixels=None,
+        coarse_to_fine=None,
+    ):
         kwargs = {}
         if profile is not None:
             kwargs["profile"] = profile
         if include_profile_meta:
             kwargs["include_profile_meta"] = True
+        if image_max_pixels is not None:
+            kwargs["image_max_pixels"] = image_max_pixels
+        if coarse_to_fine is not None:
+            kwargs["coarse_to_fine"] = coarse_to_fine
         return self.native.predict(payload, **kwargs)
 
 
@@ -118,6 +143,8 @@ def load_model(
     config_path=None,
     settings_overrides=None,
     calibrator=None,
+    image_max_pixels=None,
+    coarse_to_fine=None,
 ):
     return SenseNovaDecisionModel(
         model_dir,
@@ -135,6 +162,8 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        image_max_pixels=image_max_pixels,
+        coarse_to_fine=coarse_to_fine,
     )
 
 
@@ -205,6 +234,21 @@ def build_parser():
         action="store_true",
         help="Disable FLA autotuner cache seeding and fused BF16 prefill kernels",
     )
+    parser.add_argument(
+        "--image-max-pixels",
+        "--image_max_pixels",
+        dest="image_max_pixels",
+        type=int,
+        default=None,
+        help=f"Override image pixel budget (default: {DEFAULT_IMAGE_MAX_PIXELS}; up to {HIGHRES_IMAGE_MAX_PIXELS})",
+    )
+    parser.add_argument(
+        "--coarse-to-fine",
+        "--coarse_to_fine",
+        dest="coarse_to_fine",
+        action="store_true",
+        help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling",
+    )
     return parser
 
 
@@ -213,11 +257,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     explicit_cli_profile = args.profile if getattr(args, "_explicit_profile", False) else None
     try:
+        cli_max_pixels = validate_image_max_pixels(args.image_max_pixels, allow_none=True)
         payload = (
             json.load(sys.stdin)
             if args.input == Path("-")
             else json.loads(args.input.read_text(encoding="utf-8"))
         )
+        if isinstance(payload, dict):
+            if "image_max_pixels" in payload:
+                validate_image_max_pixels(payload["image_max_pixels"])
+            if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+                validate_c2f_compatibility(payload)
         resolve_profile_and_route(
             payload,
             base_model=DEFAULT_BASE_MODEL,
@@ -236,6 +286,8 @@ def main(argv=None):
             cuda_graph=args.cuda_graph,
             enable_profile_routes=args.enable_profile_routes,
             allow_request_profile=args.allow_request_profile,
+            image_max_pixels=cli_max_pixels,
+            coarse_to_fine=True if args.coarse_to_fine else None,
         )
         prediction = model.predict(
             payload,

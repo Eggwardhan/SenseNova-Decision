@@ -12,9 +12,10 @@ import torch
 from PIL import Image
 
 from . import InputValidationError
+from .coarse_to_fine import validate_image_max_pixels
 from .hub import resolve_media
 from .structured import image_reference, is_structured, normalize_request, question_map
-from .media import _source, prepare_images, prepare_video
+from .media import _image, _source, prepare_images, prepare_video
 
 SYSTEM = (
     "You are a multimodal decision model. Use the shared text and images in State to evaluate "
@@ -211,14 +212,16 @@ def _criteria(kind, values, limit, minimum=2):
 
 
 class DecisionProcessor:
-    def __init__(self, processor, config, codes, settings, head):
+    def __init__(self, processor, config, codes, settings, head, *, image_max_pixels=None):
         self.processor = processor
         self.tokenizer = processor.tokenizer
         self.config = config
         self.model_limit = config["text_config"]["max_position_embeddings"]
         self.max_ctx = _context_limit(self.model_limit)
         self.settings = settings
-        self.head = head
+        self.head = dict(head)
+        if image_max_pixels is not None:
+            self.head["image_max_pixels"] = validate_image_max_pixels(image_max_pixels)
         self.codes = codes
         rows = head["source_choice_ids"]
         if (
@@ -330,12 +333,35 @@ class DecisionProcessor:
         prompt = f"<|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\n{user}{ASSISTANT}{readout}"
         return prompt, list(options)
 
-    def encode(self, payload):
+    def encode_bbox_for_image(self, prompt: str, image, *, image_max_pixels: int | None = None) -> EncodedQuestion:
+        """Encode one pre-rendered bbox prompt against a single image, crop, or tile."""
+        eff_px = validate_image_max_pixels(image_max_pixels, allow_none=True)
+        features = prepare_images(
+            self.processor.image_processor, [image], self.settings, self.head, self.max_ctx, image_max_pixels=eff_px
+        )
+        image_id = self.config["image_token_id"]
+        lengths = (features["image_grid_thw"].prod(-1) // self.processor.image_processor.merge_size**2).tolist()
+        ids = _expand_image_tokens(self._ids(prompt), image_id, lengths, self.model_limit, self.max_ctx)
+        markers = self.markers["bbox"]["marker_token_ids"]
+        if any(ids.count(m) != 1 for m in markers) or ids[-1] != markers[-1]:
+            raise ValueError("Expected unique readout tokens at the end of the prompt")
+        tokens = torch.tensor(ids, dtype=torch.long).unsqueeze(0)
+        inputs = {"input_ids": tokens, "attention_mask": torch.ones_like(tokens), **features, "mm_token_type_ids": tokens.eq(image_id).int()}
+        return EncodedQuestion("bbox", inputs, [], [ids.index(m) for m in markers], None)
+
+    def encode(self, payload, *, image_max_pixels=None, _bbox_contexts=None, _defer_bbox=False):
         """Yield one CPU input per question, sharing identical consecutive image batches."""
         if not isinstance(payload, dict):
             raise InputValidationError("Expected a JSON object with state and questions")
         if payload.keys() & {"audio", "files"}:
             raise InputValidationError("Unsupported media field")
+        explicit_px = validate_image_max_pixels(image_max_pixels, allow_none=True)
+        payload_px = validate_image_max_pixels(payload["image_max_pixels"]) if "image_max_pixels" in payload else None
+        if explicit_px is not None and payload_px is not None and explicit_px != payload_px:
+            raise InputValidationError("Conflicting explicit image_max_pixels and request image_max_pixels")
+        eff_px = explicit_px if explicit_px is not None else payload_px
+        if payload.keys() & {"image_max_pixels", "coarse_to_fine"}:
+            payload = {k: v for k, v in payload.items() if k not in ("image_max_pixels", "coarse_to_fine")}
         structured = is_structured(payload)
         if not structured and "image" in payload:
             if "images" in payload:
@@ -370,9 +396,18 @@ class DecisionProcessor:
         image_lengths = None  # Reuse grid lengths only while the image batch is unchanged.
         text_limit = min(self.settings["text_max_tokens"], self.model_limit)
         limit = text_limit
+        all_single_bbox = (
+            _defer_bbox
+            and not structured
+            and len(images) == 1
+            and all(isinstance(q, dict) and q.get("type") == "bbox" for q in questions.values())
+        )
         if images:
             limit = self.model_limit
-            features = prepare_images(self.processor.image_processor, images, self.settings, self.head, self.max_ctx)
+            if not all_single_bbox:
+                features = prepare_images(
+                    self.processor.image_processor, images, self.settings, self.head, self.max_ctx, image_max_pixels=eff_px
+                )
         elif videos:
             policy = self.head["temporal"]["video_config"]
             limit = min(policy.get("video_max_input_tokens", self.model_limit), self.model_limit)
@@ -386,6 +421,12 @@ class DecisionProcessor:
             kind = question.get("type")
             if structured:
                 sources = question.get("images", [])
+                if _defer_bbox and _bbox_contexts is not None and kind == "bbox" and len(sources) == 1:
+                    evidence = "" if sources and raw == {} else state
+                    prompt, _ = self._render(question, evidence, [1], video, structured)
+                    _bbox_contexts[qid] = (prompt, sources[0], True)
+                    yield qid, None
+                    continue
                 if sources != images:
                     images = sources
                     order = list(range(1, len(images) + 1))
@@ -394,13 +435,18 @@ class DecisionProcessor:
                     if images:
                         decoded = (_structured_image(source) for source in images)
                         features = prepare_images(
-                            self.processor.image_processor, decoded, self.settings, self.head, self.max_ctx
+                            self.processor.image_processor, decoded, self.settings, self.head, self.max_ctx, image_max_pixels=eff_px
                         )
                     limit = self.model_limit if images else text_limit
                 evidence = "" if images and raw == {} else state
             else:
                 evidence = "<image>\n" * len(images) if images and raw == {} and kind != "bbox" else state
             prompt, keys = self._render(question, evidence, order, video, structured)
+            if _bbox_contexts is not None and kind == "bbox" and len(images) == 1:
+                _bbox_contexts[qid] = (prompt, images[0], structured)
+                if all_single_bbox:
+                    yield qid, None
+                    continue
             ids = self._ids(prompt)
             row_features = features
             # Only the original task budget may trigger resampling. A smaller

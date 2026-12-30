@@ -220,6 +220,8 @@ print(predict(payload)["answers"]["parcel"]["box"])
 | `--cuda-graph` | `auto` | Safetensors CUDA Graph 模式（`auto`、`lazy` 或 `off`，若设置了环境变量 `SENSENOVA_CUDA_GRAPH` 则以环境变量为准）；`auto` 在绑定端口前预热 5 个常用分桶 |
 | `--no-fast-kernels` | 未设置 | 禁用 Safetensors FLA 调优缓存预填与解码层 BF16 Prefill 融合算子（不影响 `--cuda-graph`） |
 | `--allow-request-profile` | 未设置 | 允许客户端在 Safetensors 请求体中传入 `"profile"` 覆盖基础模型名的默认配置（与 `-raw` / `-decisive` 后缀锁定路由冲突时返回 `400`） |
+| `--image-max-pixels` | `1638400` | Safetensors 默认图像像素上限（默认沿用权重或内置 `1638400` / `1.64M`，可选高分辨率最高 `3276800` / `3.28M`）；也可在单个 JSON 请求中传入 `"image_max_pixels"` 覆盖 |
+| `--coarse-to-fine` | 未设置 | 在 Safetensors 模式下默认启用两阶段 Coarse-to-Fine 定位细化与自适应视口分块（仅作用于单图 `bbox` / `box` 问题）；也可按请求传入 `"coarse_to_fine": true` 或配置对象开启 |
 | `--media-root` | 未设置 | 默认从项目根目录解析相对路径，仅允许访问 `examples/assets/` 内的文件。指定目录后，从该目录解析相对路径，且仅允许访问其中的文件 |
 | `--max-request-mib` | `256` | 请求体大小上限，单位为 MiB。gzip、zstd 解压前后和原生请求中展开后的图片总字节数均受此限制，结构化请求另有 32 MiB 上限 |
 | `--max-inflight` | `64` | 同时接收和处理的请求数上限。单个模型进程按顺序执行推理 |
