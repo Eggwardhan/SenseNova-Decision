@@ -56,6 +56,8 @@ class _DeterministicPredictorDouble:
         fast_kernels=True,
         cuda_graph="lazy",
         configured_cuda_graph=None,
+        quantization="none",
+        configured_quantization=None,
         defer_warmup=False,
         base_model=MODEL,
         enable_profile_routes=False,
@@ -72,6 +74,8 @@ class _DeterministicPredictorDouble:
         self.fast_kernels = fast_kernels
         self.cuda_graph_mode = cuda_graph
         self.configured_cuda_graph_mode = configured_cuda_graph or cuda_graph
+        self.quantization_mode = quantization
+        self.configured_quantization_mode = configured_quantization or quantization
         self.defer_warmup = defer_warmup
         self.base_model = base_model
         self.enable_profile_routes = enable_profile_routes
@@ -132,6 +136,13 @@ class _DeterministicPredictorDouble:
                 "reason": "cuda_or_triton_unavailable",
                 "ffn_layers": 0,
                 "norm_modules": 0,
+            },
+            "quantization": {
+                "requested_mode": self.quantization_mode,
+                "configured_mode": self.configured_quantization_mode,
+                "active_mode": "none",
+                "enabled": False,
+                "reason": "disabled" if self.quantization_mode == "none" else "device_cpu",
             },
             "cuda_graph": {
                 "mode": self.cuda_graph_mode,

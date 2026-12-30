@@ -125,6 +125,10 @@ class DecisionModel(nn.Module):
 
     def _notify_lifecycle_change(self) -> None:
         sync_fast_prefill(self)
+        if getattr(self, "_quantization_active", False):
+            from .fast_runtime.quantization.fusion import clear_fusion_caches
+
+            clear_fusion_caches(self)
         runner = getattr(self, "_graph_runner", None)
         if runner is not None and callable(getattr(runner, "reset", None)):
             runner.reset()

@@ -1,0 +1,817 @@
+"""Pure-CPU unit and integration tests for optional fast_runtime quantization."""
+
+from __future__ import annotations
+
+import gc
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import torch
+from torch import nn
+
+from sensenova_decision.fast_runtime import (
+    DEFAULT_QUANTIZATION_MODE,
+    QUANTIZATION_MODES,
+    resolve_quantization_mode,
+)
+from sensenova_decision.fast_runtime.quantization import (
+    BlackwellNVFP4Linear,
+    DirectFP8Linear,
+    NVFP4BackendSpec,
+    QuantizationPolicy,
+    apply_quantization,
+    audit_protected_heads,
+    clear_fusion_caches,
+    fuse_decision_model_projections,
+    is_quantizable_linear,
+    is_quantized_linear,
+    list_registered_nvfp4_backends,
+    probe_quantization_capabilities,
+    register_nvfp4_backend,
+    resolve_effective_quantization_mode,
+    resolve_nvfp4_backend,
+    triton_fused_swiglu_to_nvfp4_cuda,
+    triton_quantize_nvfp4_cuda,
+)
+
+
+def _build_aligned_decision_model():
+    from sensenova_decision.model import DecisionModel
+
+    backbone = {
+        "model_type": "qwen3_5",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "vision_start_token_id": 248053,
+        "vision_end_token_id": 248054,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "vocab_size": 256,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 32,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_value_head_dim": 32,
+            "max_position_embeddings": 256,
+            "rms_norm_eps": 1e-6,
+            "hidden_act": "silu",
+            "rope_parameters": {
+                "mrope_interleaved": True,
+                "mrope_section": [4, 6, 6],
+                "partial_rotary_factor": 1.0,
+                "rope_theta": 10000.0,
+                "rope_type": "default",
+            },
+            "tie_word_embeddings": False,
+        },
+        "vision_config": {
+            "model_type": "qwen3_5_vision",
+            "depth": 1,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_heads": 4,
+            "out_hidden_size": 128,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "temporal_patch_size": 2,
+            "in_channels": 3,
+            "num_position_embeddings": 16,
+        },
+    }
+    head = {
+        "num_classes": 8,
+        "bbox": {"intermediate_size": 32, "confidence_size": 32},
+        "temporal": {"intermediate_size": 32, "confidence_size": 32},
+    }
+    model = DecisionModel(backbone, head)
+    model.eval()
+    return model
+
+
+class QuantizationPolicyTests(unittest.TestCase):
+    def test_protected_heads_norms_embeddings_gdn_and_merger_excluded(self):
+        protected_paths = (
+            "lm_head",
+            "decision_head",
+            "bbox_head.in_proj",
+            "bbox_confidence_head.out_proj",
+            "temporal_head.in_proj",
+            "temporal_confidence_head.out_proj",
+            "model.language_model.embed_tokens",
+            "model.language_model.norm",
+            "model.language_model.final_norm",
+            "model.language_model.layers.0.input_layernorm",
+            "model.language_model.layers.0.post_attention_layernorm",
+            "model.language_model.layers.0.linear_attn.in_proj_a",
+            "model.language_model.layers.0.linear_attn.in_proj_b",
+            "model.language_model.layers.0.linear_attn.conv1d",
+            "model.visual.patch_embed.proj",
+            "model.visual.merger.linear_fc1",
+        )
+        pol = QuantizationPolicy(vision_mode="fp8", allow_llm_bias=True, allow_vision_bias=True)
+        for path in protected_paths:
+            eligible, domain, reason = is_quantizable_linear(
+                path, in_features=256, out_features=256, has_bias=False, policy=pol
+            )
+            self.assertFalse(eligible, f"Expected {path} to be protected, got {(eligible, domain, reason)}")
+            self.assertEqual(domain, "skip")
+            self.assertTrue(reason.startswith("protected_segment:"), reason)
+
+    def test_llm_and_vision_bias_policies_are_independent(self):
+        # Regression test: enabling vision quantization must NEVER relax LLM bias protection.
+        pol = QuantizationPolicy(vision_mode="fp8")
+        vis_ok, vis_domain, _ = is_quantizable_linear(
+            "model.visual.blocks.0.attn.qkv",
+            in_features=256,
+            out_features=768,
+            has_bias=True,
+            policy=pol,
+        )
+        self.assertTrue(vis_ok)
+        self.assertEqual(vis_domain, "vision")
+
+        llm_ok, llm_domain, llm_reason = is_quantizable_linear(
+            "model.language_model.layers.0.self_attn.q_proj",
+            in_features=256,
+            out_features=256,
+            has_bias=True,
+            policy=pol,
+        )
+        self.assertFalse(llm_ok)
+        self.assertEqual(llm_domain, "skip")
+        self.assertEqual(llm_reason, "llm_has_bias")
+
+        pol_no_vis_bias = QuantizationPolicy(vision_mode="fp8", allow_vision_bias=False)
+        vis_ok2, _, vis_reason2 = is_quantizable_linear(
+            "model.visual.blocks.0.attn.qkv",
+            in_features=256,
+            out_features=768,
+            has_bias=True,
+            policy=pol_no_vis_bias,
+        )
+        self.assertFalse(vis_ok2)
+        self.assertEqual(vis_reason2, "vision_has_bias")
+
+    def test_segment_matching_and_alignment_rules(self):
+        pol = QuantizationPolicy(skip_layer_indices=(1,))
+        ok, domain, _ = is_quantizable_linear(
+            "model.language_model.layers.0.mlp.gate_up_proj",
+            in_features=256,
+            out_features=512,
+            has_bias=False,
+            policy=pol,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(domain, "llm")
+
+        skipped_layer, _, reason = is_quantizable_linear(
+            "model.language_model.layers.1.mlp.down_proj",
+            in_features=256,
+            out_features=256,
+            has_bias=False,
+            policy=pol,
+        )
+        self.assertFalse(skipped_layer)
+        self.assertEqual(reason, "skipped_layer:1")
+
+        unaligned, _, reason2 = is_quantizable_linear(
+            "model.language_model.layers.0.mlp.down_proj",
+            in_features=160,
+            out_features=256,
+            has_bias=False,
+            policy=pol,
+        )
+        self.assertFalse(unaligned)
+        self.assertTrue(reason2.startswith("unaligned:"))
+
+    def test_audit_protected_heads_checks_params_buffers_and_final_norm(self):
+        model = _build_aligned_decision_model()
+        clean = audit_protected_heads(model)
+        self.assertTrue(clean["passed"], clean)
+        self.assertIn("final_norm", clean["heads"])
+        for head_name in (
+            "lm_head",
+            "bbox_head",
+            "bbox_confidence_head",
+            "temporal_head",
+            "temporal_confidence_head",
+        ):
+            self.assertIn(head_name, clean["heads"])
+
+        # Violate via non-FP32 buffer on a protected head
+        model.bbox_head.register_buffer("aux_scale", torch.ones(4, dtype=torch.bfloat16))
+        bad_buf = audit_protected_heads(model)
+        self.assertFalse(bad_buf["passed"])
+        self.assertTrue(any("buffers" in v for v in bad_buf["violations"]), bad_buf["violations"])
+        del model.bbox_head._buffers["aux_scale"]
+
+        # Violate via final_norm parameter cast
+        model.model.language_model.norm.weight.data = model.model.language_model.norm.weight.data.bfloat16()
+        bad_norm = audit_protected_heads(model)
+        self.assertFalse(bad_norm["passed"])
+        self.assertTrue(any("final_norm" in v for v in bad_norm["violations"]), bad_norm["violations"])
+
+        # Violate via abnormally replaced final_norm (unexpected module type)
+        model2 = _build_aligned_decision_model()
+        model2.model.language_model.norm = nn.Linear(128, 128, bias=False)
+        bad_replaced = audit_protected_heads(model2)
+        self.assertFalse(bad_replaced["passed"])
+        self.assertTrue(
+            any("unexpected norm module type" in v for v in bad_replaced["violations"]),
+            bad_replaced["violations"],
+        )
+
+        # Fail closed when model has no protected heads
+        empty_audit = audit_protected_heads(nn.Sequential(nn.Linear(16, 16)))
+        self.assertFalse(empty_audit["passed"])
+        self.assertIn("no_protected_heads_found", empty_audit["violations"])
+
+
+class QuantizedModuleApplyProtectionTests(unittest.TestCase):
+    def test_apply_preserves_nvfp4_and_fp8_buffer_dtypes_and_values(self):
+        lin_fp4 = nn.Linear(128, 64, bias=True, dtype=torch.bfloat16)
+        lin_fp8 = nn.Linear(128, 64, bias=True, dtype=torch.bfloat16)
+        nv_mod = BlackwellNVFP4Linear.from_linear(lin_fp4)
+        fp8_mod = DirectFP8Linear.from_linear(lin_fp8)
+
+        self.assertTrue(is_quantized_linear(nv_mod))
+        self.assertTrue(is_quantized_linear(fp8_mod))
+
+        nv_fp4_orig = nv_mod.weight_fp4.view(torch.uint8).clone()
+        nv_sc_orig = nv_mod.weight_scales.clone()
+        fp8_w_orig = fp8_mod.weight_fp8.clone()
+        fp8_sc_orig = fp8_mod.weight_scale.clone()
+
+        for op in (
+            lambda m: m.bfloat16(),
+            lambda m: m.half(),
+            lambda m: m.float(),
+            lambda m: m.to(dtype=torch.float16),
+            lambda m: m.to(dtype=torch.bfloat16),
+            lambda m: m.to(dtype=torch.float32),
+            lambda m: m.type(torch.FloatTensor),
+        ):
+            op(nv_mod)
+            op(fp8_mod)
+            self.assertEqual(nv_mod.weight_fp4.dtype, torch.float4_e2m1fn_x2)
+            self.assertEqual(nv_mod.weight_scales.dtype, torch.float8_e4m3fn)
+            self.assertEqual(fp8_mod.weight_fp8.dtype, torch.float8_e4m3fn)
+            self.assertEqual(fp8_mod.weight_scale.dtype, torch.float32)
+            self.assertTrue(torch.equal(nv_mod.weight_fp4.view(torch.uint8), nv_fp4_orig))
+            self.assertTrue(torch.equal(nv_mod.weight_scales, nv_sc_orig))
+            self.assertTrue(torch.equal(fp8_mod.weight_fp8, fp8_w_orig))
+            self.assertTrue(torch.equal(fp8_mod.weight_scale, fp8_sc_orig))
+
+        # Device move to 'meta' preserves exact quantized dtypes
+        nv_mod.to(device="meta")
+        fp8_mod.to(device="meta")
+        self.assertEqual(nv_mod.weight_fp4.device.type, "meta")
+        self.assertEqual(nv_mod.weight_fp4.dtype, torch.float4_e2m1fn_x2)
+        self.assertEqual(nv_mod.weight_scales.device.type, "meta")
+        self.assertEqual(nv_mod.weight_scales.dtype, torch.float8_e4m3fn)
+        self.assertEqual(fp8_mod.weight_fp8.device.type, "meta")
+        self.assertEqual(fp8_mod.weight_fp8.dtype, torch.float8_e4m3fn)
+        self.assertEqual(fp8_mod.weight_scale.device.type, "meta")
+        self.assertEqual(fp8_mod.weight_scale.dtype, torch.float32)
+
+    def test_decision_model_casts_preserve_quantized_buffers_and_fp32_heads(self):
+        model = _build_aligned_decision_model()
+        fake_caps = {
+            "torch_version": torch.__version__,
+            "cuda_version": None,
+            "triton_available": True,
+            "cuda_available": True,
+            "device": "cpu",
+            "sm": [12, 0],
+            "has_float4_e2m1fn_x2": True,
+            "has_float8_e4m3fn": True,
+            "nvfp4_supported": True,
+            "fp8_supported": True,
+            "details": {},
+        }
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=fake_caps,
+        ):
+            report = apply_quantization(model, mode="nvfp4_fp8down", device="cpu")
+
+        self.assertTrue(report.enabled)
+        self.assertEqual(report.active_mode, "nvfp4_fp8down")
+        self.assertGreater(report.quantized_llm_layers, 0)
+        self.assertTrue(report.head_audit["passed"])
+
+        nv_mods = [m for m in model.modules() if isinstance(m, BlackwellNVFP4Linear)]
+        fp8_mods = [m for m in model.modules() if isinstance(m, DirectFP8Linear)]
+        self.assertGreater(len(nv_mods), 0)
+        self.assertGreater(len(fp8_mods), 0)
+
+        # Stress test all DecisionModel dtype cast paths after quantization
+        for cast_fn in (
+            lambda m: m.bfloat16(),
+            lambda m: m.half(),
+            lambda m: m.to(torch.bfloat16),
+            lambda m: m.to(torch.float16),
+            lambda m: m.type(torch.bfloat16),
+            lambda m: m.float(),
+        ):
+            cast_fn(model)
+            for nv in nv_mods:
+                self.assertEqual(nv.weight_fp4.dtype, torch.float4_e2m1fn_x2)
+                self.assertEqual(nv.weight_scales.dtype, torch.float8_e4m3fn)
+            for fp8 in fp8_mods:
+                self.assertEqual(fp8.weight_fp8.dtype, torch.float8_e4m3fn)
+                self.assertEqual(fp8.weight_scale.dtype, torch.float32)
+            self.assertTrue(audit_protected_heads(model)["passed"])
+
+
+class CapabilityProbeAndFallbackTests(unittest.TestCase):
+    def test_probe_succeeds_without_torchao_installed(self):
+        # Regression test for early-return bug when torchao is absent.
+        with (
+            patch.dict(sys.modules, {"torchao": None}),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4.triton", object()),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4._DEVICE_CAPABILITY_CACHE", {}),
+        ):
+            caps_5090 = probe_quantization_capabilities("cuda:0", run_kernel_probe=False)
+            self.assertTrue(caps_5090["nvfp4_supported"])
+            self.assertTrue(caps_5090["fp8_supported"])
+            self.assertEqual(caps_5090["sm"], [12, 0])
+
+        with (
+            patch.dict(sys.modules, {"torchao": None}),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4.triton", object()),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4._DEVICE_CAPABILITY_CACHE", {}),
+        ):
+            caps_h100 = probe_quantization_capabilities("cuda:0", run_kernel_probe=False)
+            self.assertFalse(caps_h100["nvfp4_supported"])
+            self.assertTrue(caps_h100["fp8_supported"])
+
+        with (
+            patch.dict(sys.modules, {"torchao": None}),
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.get_device_capability", return_value=(8, 0)),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4.triton", object()),
+            patch("sensenova_decision.fast_runtime.quantization.nvfp4._DEVICE_CAPABILITY_CACHE", {}),
+        ):
+            caps_a100 = probe_quantization_capabilities("cuda:0", run_kernel_probe=False)
+            self.assertFalse(caps_a100["nvfp4_supported"])
+            self.assertFalse(caps_a100["fp8_supported"])
+
+    def test_mode_resolution_and_env_parsing(self):
+        self.assertEqual(DEFAULT_QUANTIZATION_MODE, "none")
+        self.assertEqual(resolve_quantization_mode(None, env={}), "none")
+        self.assertEqual(resolve_quantization_mode("none", env={"SENSENOVA_QUANTIZATION": "NVFP4_FP8DOWN"}), "nvfp4_fp8down")
+        with self.assertRaises(ValueError):
+            resolve_quantization_mode("invalid_mode", env={})
+
+        sm120 = {"nvfp4_supported": True, "fp8_supported": True, "sm": [12, 0], "details": {}}
+        sm90 = {"nvfp4_supported": False, "fp8_supported": True, "sm": [9, 0], "details": {}}
+        cpu = {"nvfp4_supported": False, "fp8_supported": False, "sm": None, "device": "cpu", "details": {"reason": "device_cpu"}}
+
+        self.assertEqual(resolve_effective_quantization_mode("none", sm120), ("none", "disabled"))
+        self.assertEqual(resolve_effective_quantization_mode("auto", sm120)[0], "nvfp4_fp8down")
+        self.assertEqual(resolve_effective_quantization_mode("auto", sm90)[0], "fp8")
+        mode_cpu, reason_cpu = resolve_effective_quantization_mode("auto", cpu)
+        self.assertEqual(mode_cpu, "none")
+        self.assertIn("fallback_bf16", reason_cpu)
+
+        # Fail-closed when explicit unsupported mode requested without allow_fallback
+        with self.assertRaises(RuntimeError):
+            resolve_effective_quantization_mode("nvfp4_fp8down", sm90)
+        with self.assertRaises(RuntimeError):
+            resolve_effective_quantization_mode("fp8", cpu)
+
+        # Soft fallback when allow_fallback=True
+        fb_mode, fb_reason = resolve_effective_quantization_mode("nvfp4", sm90, allow_fallback=True)
+        self.assertEqual(fb_mode, "none")
+        self.assertIn("fallback_bf16", fb_reason)
+
+    def test_triton_runtime_guards_reject_cpu_and_wrong_dtype(self):
+        x_cpu = torch.randn(16, 128, dtype=torch.bfloat16)
+        with self.assertRaises(RuntimeError):
+            triton_quantize_nvfp4_cuda(x_cpu)
+        with self.assertRaises(RuntimeError):
+            triton_fused_swiglu_to_nvfp4_cuda(torch.randn(16, 256, dtype=torch.bfloat16), 128)
+
+        fp8 = DirectFP8Linear.from_linear(nn.Linear(128, 64, bias=False, dtype=torch.bfloat16))
+        with self.assertRaises(RuntimeError):
+            fp8(x_cpu)
+
+
+class FusionAndPredictorIntegrationTests(unittest.TestCase):
+    def test_projection_fusion_equivalence_and_partial_slice_cache_cleanup(self):
+        model = _build_aligned_decision_model()
+        torch.manual_seed(0)
+        x = torch.randn(1, 5, 128)
+
+        sa = model.model.language_model.layers[1].self_attn
+        la = model.model.language_model.layers[0].linear_attn
+        mlp = model.model.language_model.layers[0].mlp
+
+        q_ref, k_ref, v_ref = sa.q_proj(x), sa.k_proj(x), sa.v_proj(x)
+        qkv_ref, z_ref = la.in_proj_qkv(x), la.in_proj_z(x)
+        mlp_ref = mlp(x)
+
+        summary = fuse_decision_model_projections(model)
+        self.assertEqual(summary.mlp_fused, 2)
+        self.assertEqual(summary.full_attn_qkv_fused, 1)
+        self.assertEqual(summary.gdn_qkvz_fused, 1)
+        self.assertEqual(summary.total_launches_saved, 5)
+
+        # Standard order (q, k, v) and reversed order (k, v, q) both match and clear cache
+        self.assertTrue(torch.allclose(sa.q_proj(x), q_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(sa.k_proj(x), k_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(sa.v_proj(x), v_ref, atol=1e-5))
+        self.assertIsNone(sa.q_proj._cache.fused_out)
+
+        self.assertTrue(torch.allclose(sa.k_proj(x), k_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(sa.v_proj(x), v_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(sa.q_proj(x), q_ref, atol=1e-5))
+        self.assertIsNone(sa.q_proj._cache.fused_out)
+
+        self.assertTrue(torch.allclose(la.in_proj_qkv(x), qkv_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(la.in_proj_z(x), z_ref, atol=1e-5))
+        self.assertTrue(torch.allclose(mlp(x), mlp_ref, atol=1e-5))
+
+        # Partial slice execution (e.g., skipping q_proj): weakref finalizer frees cached fused_out
+        def _partial_call():
+            with torch.no_grad():
+                local_x = torch.randn(1, 3, 128)
+                _ = sa.k_proj(local_x)
+                _ = sa.v_proj(local_x)
+                self.assertIsNotNone(sa.q_proj._cache.fused_out)
+
+        _partial_call()
+        gc.collect()
+        self.assertIsNone(sa.q_proj._cache.fused_out)
+
+        # Explicit clear_fusion_caches works immediately
+        _ = sa.k_proj(x)
+        self.assertIsNotNone(sa.q_proj._cache.fused_out)
+        cleared = clear_fusion_caches(model)
+        self.assertGreaterEqual(cleared, 2)
+        self.assertIsNone(sa.q_proj._cache.fused_out)
+
+    def test_predictor_cpu_auto_fallback_and_explicit_fail_closed(self):
+        from sensenova_decision.inference import Predictor
+
+        class _DummyProc:
+            pass
+
+        model_none = _build_aligned_decision_model()
+        pred_none = Predictor(model_none, _DummyProc(), fast_kernels=True, cuda_graph="off", quantization="none")
+        try:
+            st = pred_none.runtime_status()
+            self.assertEqual(st["quantization"]["active_mode"], "none")
+            self.assertFalse(st["quantization"]["enabled"])
+            self.assertEqual(st["quantization"]["reason"], "disabled")
+        finally:
+            pred_none.close()
+
+        model_auto = _build_aligned_decision_model()
+        pred_auto = Predictor(model_auto, _DummyProc(), fast_kernels=True, cuda_graph="off", quantization="auto")
+        try:
+            st = pred_auto.runtime_status()
+            self.assertEqual(st["quantization"]["requested_mode"], "auto")
+            self.assertEqual(st["quantization"]["active_mode"], "none")
+            self.assertFalse(st["quantization"]["enabled"])
+            self.assertIn("fallback_bf16", st["quantization"]["reason"])
+        finally:
+            pred_auto.close()
+
+        model_fail = _build_aligned_decision_model()
+        with self.assertRaises(RuntimeError):
+            Predictor(model_fail, _DummyProc(), fast_kernels=True, cuda_graph="off", quantization="nvfp4_fp8down")
+
+    def test_lazy_imports_and_cli_quantization_flags(self):
+        # Verify fast_runtime top-level import keeps torch and triton unloaded.
+        code = (
+            "import sys, sensenova_decision.fast_runtime as fr; "
+            "assert fr.DEFAULT_QUANTIZATION_MODE == 'none'; "
+            "assert 'nvfp4_fp8down' in fr.QUANTIZATION_MODES; "
+            "assert 'torch' not in sys.modules; "
+            "assert 'triton' not in sys.modules"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        import inference as cli_mod
+        import serve_sensenova_decision as srv_mod
+
+        parsed_cli = cli_mod.build_parser().parse_args(["--quantization", "nvfp4_fp8down"])
+        self.assertEqual(parsed_cli.quantization, "nvfp4_fp8down")
+        self.assertEqual(set(QUANTIZATION_MODES), {"none", "auto", "nvfp4_fp8down", "nvfp4", "fp8"})
+
+        parsed_srv = srv_mod.parse_args(["--safetensors", "/tmp/fake.safetensors", "--quantization", "auto"])
+        self.assertEqual(parsed_srv.quantization, "auto")
+        with self.assertRaises(SystemExit):
+            srv_mod.parse_args(["--model-dir", "/tmp/gguf", "--quantization", "auto"])
+
+
+class OfflineNumericalFidelityAndBenchmarkHarnessTests(unittest.TestCase):
+    def test_nvfp4_and_fp8_weight_roundtrip_fidelity_bounds_cpu(self):
+        from sensenova_decision.fast_runtime.quantization.nvfp4 import _quantize_nvfp4_weight_torch
+
+        torch.manual_seed(42)
+        w = torch.randn(128, 256, dtype=torch.bfloat16) * 0.05
+
+        # 1. FP8 per-channel weight roundtrip fidelity
+        lin = nn.Linear(256, 128, bias=False, dtype=torch.bfloat16)
+        lin.weight.data.copy_(w)
+        fp8_mod = DirectFP8Linear.from_linear(lin)
+        w_fp8_deq = fp8_mod.weight_fp8.float() * fp8_mod.weight_scale.t().float()
+        w_ref = w.float()
+        fp8_cos = torch.nn.functional.cosine_similarity(w_ref.flatten(), w_fp8_deq.flatten(), dim=0).item()
+        fp8_rel_mae = (w_ref - w_fp8_deq).abs().mean().item() / w_ref.abs().mean().item()
+        self.assertGreater(fp8_cos, 0.9985, f"FP8 cosine too low: {fp8_cos}")
+        self.assertLess(fp8_rel_mae, 0.04, f"FP8 relative MAE too high: {fp8_rel_mae}")
+
+        # 2. NVFP4 E2M1 + 128x4 swizzled FP8 scale roundtrip fidelity
+        w_fp4, swizzled_sc = _quantize_nvfp4_weight_torch(w, prescale=4.0)
+        raw_u8 = w_fp4.view(torch.uint8)
+        lo = raw_u8 & 0x0F
+        hi = (raw_u8 >> 4) & 0x0F
+        nibbles = torch.stack((lo, hi), dim=-1).view(128, 256)
+        lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32)
+        vals = lut[(nibbles & 0x07).long()] * torch.where((nibbles & 0x08) != 0, -1.0, 1.0)
+        # Unswizzle 128x4 blocked scales back to [128, 256 // 16]
+        c_blocks = 256 // 16
+        sc_unswizzled = (
+            swizzled_sc.view(1, c_blocks // 4, 32, 4, 4)
+            .permute(0, 3, 2, 1, 4)
+            .contiguous()
+            .view(128, c_blocks)
+            .float()
+        )
+        w_nv_deq = (vals.view(128, c_blocks, 16) * sc_unswizzled.unsqueeze(-1)).view(128, 256) / 4.0
+        nv_cos = torch.nn.functional.cosine_similarity(w_ref.flatten(), w_nv_deq.flatten(), dim=0).item()
+        nv_rel_mae = (w_ref - w_nv_deq).abs().mean().item() / w_ref.abs().mean().item()
+        self.assertGreater(nv_cos, 0.990, f"NVFP4 cosine too low: {nv_cos}")
+        self.assertLess(nv_rel_mae, 0.14, f"NVFP4 relative MAE too high: {nv_rel_mae}")
+
+    def test_benchmark_quantization_builtin_suite_and_alignment_math(self):
+        import tempfile
+        from pathlib import Path
+        import tests.benchmark_quantization as bq
+
+        suite = bq.build_builtin_suite()
+        categories = {item["category"] for item in suite}
+        self.assertEqual(
+            categories,
+            {"binary", "multiple_choice", "multi_label", "ranking", "scoring", "bounding_box"},
+        )
+
+        # Verify custom JSONL loader supports both wrapped and direct payload forms
+        with tempfile.TemporaryDirectory() as tmp:
+            ds = Path(tmp) / "custom.jsonl"
+            ds.write_text(
+                "\n".join(
+                    [
+                        '{"id":"row1","payload":{"state":"ok","questions":{"q":{"type":"noul","instructions":"ok?"}}}}',
+                        '{"state":"ok","questions":{"q":{"type":"noul","instructions":"ok?"}}}',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            loaded = bq.load_jsonl_dataset(ds)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(loaded[0]["id"], "row1")
+
+        # Verify alignment & KL divergence metrics on synthetic outputs
+        ref = {
+            "s1": {
+                "q1": {"type": "choice", "probabilities": {"a": 0.8, "b": 0.2}},
+                "q2": {"type": "noul", "noul": 0.9},
+                "q3": {"type": "bbox", "bbox": {"x1": 0.1, "y1": 0.2, "x2": 0.5, "y2": 0.6}, "confidence": 0.8},
+            }
+        }
+        cand = {
+            "s1": {
+                "q1": {"type": "choice", "probabilities": {"a": 0.75, "b": 0.25}},
+                "q2": {"type": "noul", "noul": 0.85},
+                "q3": {"type": "bbox", "bbox": {"x1": 0.11, "y1": 0.2, "x2": 0.49, "y2": 0.6}, "confidence": 0.78},
+            }
+        }
+        align = bq.compute_suite_alignment(cand, ref)
+        self.assertEqual(align["top1_agreement"], 1.0)
+        self.assertEqual(align["flips"], 0)
+        self.assertAlmostEqual(align["prob_mae"], 0.05, places=5)
+        self.assertGreater(align["kl_mean"], 0.0)
+        self.assertAlmostEqual(align["bbox_coord_l1"], 0.005, places=5)
+
+        parsed = bq.build_parser().parse_args(["--model", "/tmp/m", "--modes", "bf16_eager,fp8,nvfp4"])
+        self.assertEqual(parsed.modes, "bf16_eager,fp8,nvfp4")
+
+        # Non-object JSONL line must raise ValueError
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_ds = Path(tmp) / "bad.jsonl"
+            bad_ds.write_text("[1, 2, 3]\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                bq.load_jsonl_dataset(bad_ds)
+
+
+class SMBackendRegistryAndR1RegressionTests(unittest.TestCase):
+    def test_sm_backend_registry_default_custom_and_fallback(self):
+        import sensenova_decision.fast_runtime.quantization.nvfp4 as nv_mod
+
+        self.assertIn((12, 0), list_registered_nvfp4_backends())
+        sm120_spec = resolve_nvfp4_backend((12, 0))
+        self.assertIsNotNone(sm120_spec)
+        self.assertEqual(sm120_spec.linear_cls, BlackwellNVFP4Linear)
+        self.assertIsNone(resolve_nvfp4_backend((9, 0)))
+
+        class _MockSM100NVFP4Linear(BlackwellNVFP4Linear):
+            pass
+
+        custom_spec = NVFP4BackendSpec(
+            sm_arch=(10, 0),
+            name="mock_sm100_nvfp4",
+            linear_cls=_MockSM100NVFP4Linear,
+            quantize_fn=triton_quantize_nvfp4_cuda,
+            probe_fn=lambda _dev: (True, "ok:mock_sm100"),
+        )
+        try:
+            register_nvfp4_backend(custom_spec)
+            self.assertIn((10, 0), list_registered_nvfp4_backends())
+            self.assertIs(resolve_nvfp4_backend((10, 0)), custom_spec)
+            with self.assertRaises(ValueError):
+                register_nvfp4_backend(custom_spec)
+
+            # Registered custom SM routes probe & apply_quantization to its linear_cls
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.get_device_capability", return_value=(10, 0)),
+                patch("sensenova_decision.fast_runtime.quantization.nvfp4.triton", object()),
+                patch("sensenova_decision.fast_runtime.quantization.nvfp4._DEVICE_CAPABILITY_CACHE", {}),
+            ):
+                caps_100 = probe_quantization_capabilities("cuda:0", run_kernel_probe=False)
+                self.assertTrue(caps_100["nvfp4_supported"])
+                self.assertEqual(caps_100["nvfp4_backend"], "mock_sm100_nvfp4")
+
+            model = _build_aligned_decision_model()
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=caps_100,
+            ):
+                rep = apply_quantization(model, mode="nvfp4", device="cpu")
+            self.assertTrue(rep.enabled)
+            self.assertTrue(any(isinstance(m, _MockSM100NVFP4Linear) for m in model.modules()))
+
+            # Unregistered SM with FP8 support (e.g. sm_101) safely falls back to fp8 under auto
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.current_device", return_value=0),
+                patch("torch.cuda.get_device_capability", return_value=(10, 1)),
+                patch("sensenova_decision.fast_runtime.quantization.nvfp4.triton", object()),
+                patch("sensenova_decision.fast_runtime.quantization.nvfp4._DEVICE_CAPABILITY_CACHE", {}),
+            ):
+                caps_101 = probe_quantization_capabilities("cuda:0", run_kernel_probe=False)
+                self.assertFalse(caps_101["nvfp4_supported"])
+                self.assertTrue(caps_101["fp8_supported"])
+                eff_mode, _ = resolve_effective_quantization_mode("auto", caps_101)
+                self.assertEqual(eff_mode, "fp8")
+        finally:
+            nv_mod._NVFP4_BACKENDS.pop((10, 0), None)
+
+    def test_public_triton_wrappers_and_linear_dimension_validation(self):
+        from sensenova_decision.fast_runtime.quantization.nvfp4 import _quantize_nvfp4_weight_torch
+
+        # Triton wrapper ndim / alignment / width checks
+        with self.assertRaises(ValueError):
+            triton_quantize_nvfp4_cuda(torch.randn(128, dtype=torch.bfloat16))
+        with self.assertRaises(ValueError):
+            triton_quantize_nvfp4_cuda(torch.randn(2, 16, 128, dtype=torch.bfloat16))
+        with self.assertRaises(ValueError):
+            triton_quantize_nvfp4_cuda(torch.randn(16, 80, dtype=torch.bfloat16))
+        with self.assertRaises(ValueError):
+            triton_fused_swiglu_to_nvfp4_cuda(torch.randn(16, 256, dtype=torch.bfloat16), 64)
+        with self.assertRaises(ValueError):
+            triton_fused_swiglu_to_nvfp4_cuda(torch.randn(16, 160, dtype=torch.bfloat16), 80)
+
+        # Upfront NVFP4 & FP8 module dimension and alignment validation
+        for bad_in, bad_out in ((0, 64), (128, 0), (80, 64), (128, 10)):
+            with self.assertRaises(ValueError):
+                BlackwellNVFP4Linear(bad_in, bad_out)
+        with self.assertRaises(ValueError):
+            _quantize_nvfp4_weight_torch(torch.randn(64, 80, dtype=torch.bfloat16))
+
+        nv = BlackwellNVFP4Linear(128, 64)
+        with self.assertRaises(ValueError):
+            nv(torch.randn(4, 64, dtype=torch.bfloat16))
+        with self.assertRaises(ValueError):
+            nv.forward_from_gate_up(torch.randn(4, 256, dtype=torch.bfloat16), width=64)
+        with self.assertRaises(ValueError):
+            nv.forward_from_gate_up(torch.randn(4, 128, dtype=torch.bfloat16), width=128)
+
+        for bad_in, bad_out in ((0, 64), (64, 0), (10, 64), (64, 10)):
+            with self.assertRaises(ValueError):
+                DirectFP8Linear(bad_in, bad_out)
+        fp8 = DirectFP8Linear(64, 64)
+        with self.assertRaises(ValueError):
+            fp8(torch.randn(4, 32, dtype=torch.bfloat16))
+
+    def test_split_slice_cache_inplace_mutation_multithreading_and_direct_api_lifecycle(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        model = _build_aligned_decision_model()
+        torch.manual_seed(7)
+        sa = model.model.language_model.layers[1].self_attn
+        fuse_decision_model_projections(model)
+        self.assertTrue(getattr(model, "_quantization_active", False))
+
+        # 1. Partial slice (skipping q_proj) + in-place x.copy_(new_x) must NOT return stale cache
+        with torch.no_grad():
+            x_buf = torch.randn(1, 4, 128)
+            k1 = sa.k_proj(x_buf).clone()
+            v1 = sa.v_proj(x_buf).clone()
+            self.assertIsNotNone(sa.q_proj._cache.fused_out)
+
+            x_new = torch.randn(1, 4, 128) * 3.0 + 1.5
+            x_buf.copy_(x_new)
+            k2 = sa.k_proj(x_buf).clone()
+            v2 = sa.v_proj(x_buf).clone()
+
+            fused_expected = sa.qkv_proj(x_new)
+            k_out = sa.k_proj.out_features
+            q_out = sa.q_proj.out_features
+            v_out = sa.v_proj.out_features
+            self.assertFalse(torch.allclose(k1, k2))
+            self.assertTrue(torch.allclose(k2, fused_expected[..., q_out : q_out + k_out], atol=1e-5))
+            self.assertTrue(torch.allclose(v2, fused_expected[..., q_out + k_out : q_out + k_out + v_out], atol=1e-5))
+
+        # 1b. Also verify under torch.inference_mode() (inference tensors have no _version counter)
+        with torch.inference_mode():
+            xi = torch.randn(1, 4, 128)
+            exp_i = sa.qkv_proj(xi)
+            qi, ki, vi = sa.q_proj(xi), sa.k_proj(xi), sa.v_proj(xi)
+            self.assertTrue(torch.allclose(torch.cat((qi, ki, vi), dim=-1), exp_i, atol=1e-5))
+            self.assertIsNone(sa.q_proj._cache.fused_out)
+
+            # Partial slice + in-place reuse under inference_mode() must still recompute on seen_mask
+            k_a = sa.k_proj(xi).clone()
+            xi.copy_(torch.randn(1, 4, 128) * 2.5 - 1.0)
+            k_b = sa.k_proj(xi).clone()
+            exp_i2 = sa.qkv_proj(xi)
+            self.assertFalse(torch.allclose(k_a, k_b))
+            self.assertTrue(torch.allclose(k_b, exp_i2[..., q_out : q_out + k_out], atol=1e-5))
+            clear_fusion_caches(model)
+
+        # 2. Direct apply_quantization() lifecycle hooks (.bfloat16() / .to() / load_state_dict()) clear cache
+        with torch.no_grad():
+            _ = sa.k_proj(x_buf)
+            self.assertIsNotNone(sa.q_proj._cache.fused_out)
+            model.bfloat16()
+            self.assertIsNone(sa.q_proj._cache.fused_out)
+
+            x_bf = torch.randn(1, 4, 128, dtype=torch.bfloat16)
+            _ = sa.k_proj(x_bf)
+            self.assertIsNotNone(sa.q_proj._cache.fused_out)
+            model.to(torch.float32)
+            self.assertIsNone(sa.q_proj._cache.fused_out)
+
+            sd = {k: v.clone() for k, v in model.state_dict().items()}
+            _ = sa.k_proj(x_buf)
+            self.assertIsNotNone(sa.q_proj._cache.fused_out)
+            model.load_state_dict(sd, strict=True)
+            self.assertIsNone(sa.q_proj._cache.fused_out)
+
+        # 3. Multithreaded concurrent access to _SplitSliceCache stays isolated per thread
+        def _worker(seed: int) -> bool:
+            g = torch.Generator().manual_seed(seed)
+            with torch.no_grad():
+                for _ in range(8):
+                    tx = torch.randn(1, 3, 128, generator=g)
+                    expected = sa.qkv_proj(tx)
+                    q = sa.q_proj(tx)
+                    k = sa.k_proj(tx)
+                    v = sa.v_proj(tx)
+                    cat = torch.cat((q, k, v), dim=-1)
+                    if not torch.allclose(cat, expected, atol=1e-5):
+                        return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_worker, [101, 202, 303, 404]))
+        self.assertTrue(all(results))
+
+
+if __name__ == "__main__":
+    unittest.main()

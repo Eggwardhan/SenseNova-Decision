@@ -1,0 +1,103 @@
+# Blackwell (sm_120) NVFP4 & FP8 Quantization Evaluation Report
+
+<div align="center">
+  <a href="nvfp4-quantization-report_CN.md">简体中文</a>　/　<strong>English</strong>
+  <br>
+  <a href="../README.md">Overview</a>　·　<a href="safetensors-quickstart.md">Safetensors Guide</a>　·　<a href="en/validation.md">Validation</a>
+</div>
+
+This report presents end-to-end accuracy, probability calibration, visual localization fidelity, latency, memory footprint, CUDA Graph compatibility, and post-quantization cast resilience measurements for the optional `sensenova_decision.fast_runtime.quantization` plugin on NVIDIA Blackwell (`sm_120`).
+
+## 1. Hardware, Software & Evaluation Methodology
+
+- **GPU**: NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM, single-GPU isolated run)
+- **Software stack**: PyTorch `2.10.0+cu128`, CUDA `12.8`, Triton `3.6.0`, Python `3.12`, zero `torchao` dependency
+- **Checkpoint**: `SenseNova-Decision-4B` (`model.safetensors`, `profile="raw"`, unmodified weights and `config.json`)
+- **Strict independent baseline**: `bf16_eager` (`fast_kernels=False, cuda_graph="off", quantization="none"`) is kept strictly independent and never overwritten. All optimized modes (`bf16_fast`, `fp8`, `nvfp4_fp8down`, `nvfp4`) are evaluated against both `bf16_eager` and `bf16_fast`.
+- **Quantization scope**:
+  - **Quantized (128 fused decoder linear modules)**: 32 MLP `gate_up_proj` + 32 MLP `down_proj` + 8 Full-Attention `qkv_proj` + 8 Full-Attention `o_proj` + 24 Gated DeltaNet `in_proj_qkvz` + 24 Gated DeltaNet `out_proj` (sibling projection fusion saves **72 GEMM launches** per forward pass: 200 -> 128).
+  - **Strictly protected in BF16/FP32 (155 skipped modules)**: embeddings (`embed_tokens`), all decoder/vision norms including FP32 `final_norm`, Gated DeltaNet `in_proj_a`/`in_proj_b` and `conv1d`, vision tower (`bf16` by default) including `merger`, and all five FP32 readout heads (`lm_head`, `bbox_head`, `bbox_confidence_head`, `temporal_head`, `temporal_confidence_head`).
+  - `nvfp4_fp8down` (selected by `quantization="auto"` on `sm_120`): 96 `BlackwellNVFP4Linear` + 32 `DirectFP8Linear` (`mlp.down_proj`).
+  - **Extensible SM Backend Registry (`sensenova_decision/fast_runtime/quantization/nvfp4.py`)**: NVFP4 dispatch routes dynamically via `resolve_nvfp4_backend(cc)` (`sm_120` registered by default via `register_nvfp4_backend(NVFP4BackendSpec(...))`), enabling future SM backends to plug in without altering `Predictor`, CLI, HTTP, `policy.py`, or `fusion.py`. Unregistered SMs fall back cleanly to `fp8` (`sm >= 8.9`) or BF16 (`none`).
+
+## 2. Accuracy, Probability Calibration & Visual Localization Fidelity
+
+### 2.1 Multi-Task Decision Suite (231 Tasks: Choice n=139, Noul n=74, Score n=18)
+
+| Mode | Correct / 231 (Acc) | Brier | ECE | Top-1 vs `bf16_eager` (Flips) | Prob MAE vs `bf16_eager` | Prob P95 | Prob Max | KL Mean | Top-1 vs `bf16_fast` | Prob MAE vs `bf16_fast` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bf16_eager` *(ref)* | 197/231 (85.28%) | 0.2267 | 0.0914 | 100.00% (0) | 0.00000 | 0.00000 | 0.00000 | 0.00000 | — | — |
+| `bf16_fast` | 196/231 (84.85%) | 0.2264 | 0.1005 | 99.57% (1) | 0.00080 | 0.00479 | 0.03198 | 0.00005 | 100.00% | 0.00000 |
+| `fp8` | 197/231 (85.28%) | 0.2311 | 0.0923 | 99.13% (2) | 0.00443 | 0.02886 | 0.17062 | 0.00173 | 98.70% | 0.00427 |
+| `nvfp4_fp8down` | 199/231 (86.15%) | 0.2171 | 0.0764 | 96.10% (9) | 0.02274 | 0.10339 | 0.69715 | 0.04189 | 96.54% | 0.02269 |
+| `nvfp4` | 196/231 (84.85%) | 0.2280 | 0.0946 | 95.67% (10) | 0.02524 | 0.13525 | 0.86519 | 0.05772 | 96.10% | 0.02518 |
+
+> **Calibration note**: The +2/+3 task accuracy variance of `nvfp4_fp8down` on 231 tasks is small-sample variance rather than an accuracy improvement over BF16. Keeping `mlp.down_proj` in FP8 (`nvfp4_fp8down`) reduces worst-case probability tail drift (`Prob Max` `0.865 -> 0.697`, `Prob P95` `0.135 -> 0.103`, `KL Mean` `0.0577 -> 0.0419`) compared to all-NVFP4. For strictest probability fidelity, use `fp8` (`Prob MAE 0.00443`, `KL 0.00173`, `99.13%` Top-1 agreement vs `bf16_eager`).
+
+### 2.2 Per-Head Breakdown vs Independent `bf16_eager`
+
+| Mode | `choice` (n=139): Acc / Top-1 / Prob MAE / KL | `noul` (n=74): Acc / Top-1 / Prob MAE / KL | `score` (n=18): Acc / Top-1 / Prob MAE / KL |
+| :--- | :---: | :---: | :---: |
+| `bf16_eager` | 86.33% / 100.00% / 0.00000 / 0.00000 | 83.78% / 100.00% / 0.00000 / 0.00000 | 83.33% / 100.00% / 0.00000 / 0.00000 |
+| `bf16_fast` | 86.33% / 100.00% / 0.00066 / 0.00006 | 82.43% / 98.65% / 0.00117 / 0.00003 | 83.33% / 100.00% / 0.00126 / 0.00009 |
+| `fp8` | 86.33% / 98.56% / 0.00391 / 0.00224 | 83.78% / 100.00% / 0.00644 / 0.00089 | 83.33% / 100.00% / 0.00485 / 0.00131 |
+| `nvfp4_fp8down` | 87.77% / 96.40% / 0.02052 / 0.05591 | 83.78% / 97.30% / 0.03070 / 0.01851 | 83.33% / 88.89% / 0.02564 / 0.02976 |
+| `nvfp4` | 86.33% / 94.96% / 0.02518 / 0.08105 | 82.43% / 98.65% / 0.02526 / 0.01577 | 83.33% / 88.89% / 0.02571 / 0.05005 |
+
+### 2.3 Visual Bounding-Box Grounding (50 Stratified Images) & Post-Cast Protection Stress Test
+
+| Mode | BBox mIoU | IoU@0.5 | BBox Coord L1 vs `bf16_eager` | BBox Conf MAE vs `bf16_eager` | Post-`.bfloat16()`/`.to()` Audit & Output Diff |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `bf16_eager` | 0.7795 | 86.0% | 0.00000 | 0.00000 | N/A |
+| `bf16_fast` | 0.7795 | 86.0% | 0.00020 | 0.00154 | N/A |
+| `fp8` | 0.7791 | 84.0% | 0.00161 | 0.00878 | **PASS** (5/5 heads + `final_norm` FP32, `0.0` prob diff) |
+| `nvfp4_fp8down` | 0.7662 | 84.0% | 0.00412 | 0.02936 | **PASS** (5/5 heads + `final_norm` FP32, `0.0` prob diff) |
+| `nvfp4` | 0.7695 | 82.0% | 0.00610 | 0.03672 | **PASS** (5/5 heads + `final_norm` FP32, `0.0` prob diff) |
+
+## 3. Inference Latency, Memory Footprint & CUDA Graph Statistics
+
+### 3.1 Full Evaluation Run (P50 Latency, Steady-State / Peak VRAM & CUDA Graph Hits)
+
+| Mode | `short_300` P50 (ms) | `med_1500` P50 (ms) | `long_4000` P50 (ms) | `img_1` P50 (ms) | `img_4` P50 (ms) | Speedup vs `bf16_fast` (`short_300` / `long_4000`) | Steady VRAM (MiB) | Load Peak VRAM (MiB) | Quant Time (s) | Graph Hits / Fallbacks |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bf16_eager` | 48.77 | 90.29 | 228.88 | 68.42 | 132.41 | 0.51× / 0.96× | 8,794.2 | 9,401.1 | — | 0 / 0 |
+| `bf16_fast` | 25.08 | 93.27 | 220.14 | 44.87 | 134.67 | 1.00× / 1.00× | 8,882.2 | 9,490.0 | — | 324 / 7 |
+| `fp8` | 15.71 | 57.74 | 139.14 | 34.76 | 100.44 | **1.60× / 1.58×** | **5,571.7** | 12,791.2 | 0.20 | 324 / 7 |
+| `nvfp4_fp8down` | 11.01 | 40.55 | 101.31 | 30.51 | 87.04 | **2.28× / 2.17×** | **4,477.1** | 11,392.1 | 0.23 | 324 / 7 |
+| `nvfp4` | 10.19 | 36.02 | 92.33 | 29.07 | 82.48 | **2.46× / 2.38×** | **4,183.8** | 10,953.8 | 0.24 | 324 / 7 |
+
+- **CUDA Graph compatibility**: All quantized modes capture all 10 sequence buckets (`[192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096]`) with identical `324` graph hits and `7` `seq_len_gt_max_bucket` eager fallbacks as `bf16_fast` (zero graph breaks).
+- **Steady-state VRAM savings**: `fp8` reduces steady-state allocated GPU memory by **37.3%**, `nvfp4_fp8down` by **49.6%**, and `nvfp4` by **52.9%** relative to `bf16_fast`. (Transient load-peak VRAM is higher by ~1.5–3.3 GiB while converting loaded BF16 tensors in-place prior to freeing them.)
+- **Zero-dependency `auto` check**: With `torchao` explicitly blocked, `quantization="auto"` selects `nvfp4_fp8down` on `sm_120`, coordinates `install_fast_prefill(..., fuse_ffn=False)` (`ffn_layers=0`, `norm_modules=64`), and completes inference cleanly.
+
+### 3.2 Built-In Reproducible Validation Suite (`tests/benchmark_quantization.py`)
+
+Measured on the same RTX 5090 (`sm_120`) using the repository's self-contained 9-item multi-task suite (11 probability questions across binary, multiple-choice, multi-label, ranking, and ordinal scoring, plus 1 synthetic bounding-box task):
+
+| Mode | Active Quant | Top-1 vs `bf16_eager` | Prob MAE | Prob P95 | KL Mean | BBox L1 | `short_300` P50 / P95 (ms) | `med_1500` P50 / P95 (ms) | `long_4000` P50 / P95 (ms) | `img_1` P50 / P95 (ms) | Graph Hits | Cast Stress |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bf16_eager` | `none` | 100.00% | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 47.30 / 47.45 | 79.28 / 79.36 | 176.74 / 177.45 | 61.94 / 62.20 | 0 | N/A |
+| `bf16_fast` | `none` | 100.00% | 0.00006 | 0.00020 | 0.00000 | 0.00028 | 24.81 / 25.02 | 77.74 / 78.17 | 200.26 / 200.96 | 38.14 / 38.20 | 52 | N/A |
+| `fp8` | `fp8` | 100.00% | 0.00123 | 0.00813 | 0.00058 | 0.00088 | 15.47 / 15.52 | 44.68 / 44.88 | 134.74 / 135.24 | 28.00 / 28.03 | 52 | **PASS** |
+| `nvfp4_fp8down` | `nvfp4_fp8down` | 100.00% | 0.00335 | 0.02305 | 0.00505 | 0.00458 | 10.77 / 10.78 | 31.29 / 32.63 | 101.27 / 101.45 | 23.76 / 24.18 | 52 | **PASS** |
+| `nvfp4` | `nvfp4` | 100.00% | 0.00386 | 0.02719 | 0.01153 | 0.01133 | 9.95 / 9.97 | 26.25 / 26.38 | 94.45 / 94.65 | 23.53 / 23.56 | 52 | **PASS** |
+
+## 4. Reproducing These Results
+
+```bash
+# 1. Pure-CPU unit, policy, cast-protection, and round-trip fidelity tests
+python -m pytest tests/test_quantization.py -v
+
+# 2. One-command GPU accuracy, calibration, latency, and cast-stress verification (no external datasets needed)
+python tests/benchmark_quantization.py \
+  --model ./models/SenseNova-Decision-4B \
+  --modes bf16_eager,bf16_fast,fp8,nvfp4_fp8down,nvfp4 \
+  --output quantization_benchmark.json
+
+# 3. Evaluate on your own JSONL decision dataset
+python tests/benchmark_quantization.py \
+  --model ./models/SenseNova-Decision-4B \
+  --modes bf16_eager,fp8,nvfp4_fp8down \
+  --dataset ./my_eval_tasks.jsonl \
+  --output custom_quantization_benchmark.json
+```

@@ -10,6 +10,8 @@ from typing import Any, Mapping, Sequence
 DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 WARMUP_GRAPH_BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096)
 CUDA_GRAPH_MODES: tuple[str, ...] = ("off", "lazy", "auto")
+QUANTIZATION_MODES: tuple[str, ...] = ("none", "auto", "nvfp4_fp8down", "nvfp4", "fp8")
+DEFAULT_QUANTIZATION_MODE: str = "none"
 MAX_FUSED_SWIGLU_TOKENS: int = 32768
 
 PROTECTED_AUX_HEAD_NAMES: tuple[str, ...] = (
@@ -35,6 +37,27 @@ def resolve_cuda_graph_mode(
     if lowered not in CUDA_GRAPH_MODES:
         raise ValueError(
             f"Invalid cuda_graph mode {selected!r}; expected one of: {', '.join(CUDA_GRAPH_MODES)}"
+        )
+    return lowered
+
+
+def resolve_quantization_mode(
+    mode: str | None = DEFAULT_QUANTIZATION_MODE,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve optional quantization mode, honoring ``SENSENOVA_QUANTIZATION``."""
+    environ = os.environ if env is None else env
+    raw_override = environ.get("SENSENOVA_QUANTIZATION", "").strip()
+    selected = (
+        raw_override
+        if raw_override
+        else (DEFAULT_QUANTIZATION_MODE if mode is None else str(mode).strip())
+    )
+    lowered = selected.lower()
+    if lowered not in QUANTIZATION_MODES:
+        raise ValueError(
+            f"Invalid quantization mode {selected!r}; expected one of: {', '.join(QUANTIZATION_MODES)}"
         )
     return lowered
 

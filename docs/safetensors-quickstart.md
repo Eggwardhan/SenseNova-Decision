@@ -66,6 +66,30 @@ uv pip install --no-build-isolation "causal-conv1d>=1.5"
 | FLA autotuner cache seeding | Enabled when `--no-fast-kernels` is not set | Pre-populates 12 verified Triton autotuner cache entries across 8 FLA kernels (`13` cache keys) only when running on a single-architecture CUDA host matching the verified `flash-linear-attention 0.4.x` + `Triton 3.2.x` version pair, exact ordered `tuner.keys` signature, exact positive integer `(num_warps, num_stages, num_ctas)`, and verified `>=200 KiB` per-block shared memory (such as NVIDIA H100 `sm_90`, 227 KiB opt-in shared memory). The locked `uv.lock` `--extra cuda` stack (`flash-linear-attention 0.6.2` / `Triton 3.9.0`), GPUs with `<200 KiB` or unknown shared memory per block (such as `sm_89` or `sm_120`), and heterogeneous or partially unreadable multi-GPU hosts skip pre-seeding (`0` keys written) and rely on native Triton autotuning. |
 | Decoder BF16 prefill fusions | Enabled when `--no-fast-kernels` is not set (CUDA BF16 + Triton) | Applies `(1 + weight)` unit-offset RMSNorm only to decoder-layer `input_layernorm` and `post_attention_layernorm`, and concatenates `gate_proj.weight` + `up_proj.weight` into a shared `packed_gate_up` buffer (`silu(gate) * up` with 64-bit row offsets; sequences above `32768` tokens fall back to split projections). Concatenation allocates a temporary `~90 MiB` buffer per layer during initialization before rebinding both projections as views. |
 | Discrete-bucket CUDA Graphs | CLI: `off`; Python: `lazy`; HTTP: `auto` | Provides 10 discrete sequence-length buckets (`192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`) sharing a CUDA Graph memory pool, with static per-bucket input/position/mask/readout buffers and side-stream warmup synchronization. In `auto` mode, the HTTP service explicitly pre-warms 5 common buckets (`256, 512, 1024, 2048, 4096`) prior to binding the port; remaining buckets capture on first matching request. Requests above `4096` tokens, video inputs, non-CUDA devices, or hosts with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` run via Eager execution. Setting `SENSENOVA_CUDA_GRAPH=auto\|lazy\|off` in the environment takes precedence over CLI flags and Python arguments (including overriding `--cuda-graph off`). Note that `--no-fast-kernels` controls FLA seeding and prefill fusions only; pass `--cuda-graph off` (with `SENSENOVA_CUDA_GRAPH` unset) to disable CUDA Graphs. |
+| Optional NVFP4 / FP8 quantization | Disabled (`none`) | Opt-in zero-dependency post-load quantization of eligible decoder linear projections via native PyTorch `torch._scaled_mm` and Triton kernels (`none`, `auto`, `nvfp4_fp8down`, `nvfp4`, `fp8`), with sibling QKV / GDN / GateUp projection fusion and `fuse_ffn=False` coordination with `install_fast_prefill`. On NVIDIA Blackwell (`sm_120`, e.g. RTX 5090), `auto` selects `nvfp4_fp8down` (NVFP4 W4A4 with FP8 `down_proj` for lower tail drift); on Ada/Hopper (`sm_89`/`sm_90`), `auto` selects `fp8`; on unsupported GPUs, CPU, or MPS, `auto` falls back cleanly to BF16 (`none`) while explicit unsupported modes raise `RuntimeError`. Embeddings, norms (`final_norm`), GDN `in_proj_a`/`in_proj_b`, ViT `merger`, and all five FP32 readout heads (`lm_head`, `bbox_head`, `bbox_confidence_head`, `temporal_head`, `temporal_confidence_head`) are strictly protected and audited after quantization. Quantized weight/scale buffers are also shielded from accidental dtype casts under `.bfloat16()`/`.half()`/`.to()`. Setting `SENSENOVA_QUANTIZATION` overrides the argument/CLI default. |
+
+### Optional GPU Quantization (`sm_120` NVFP4 & `sm_89+` FP8)
+
+Quantization is opt-in (`quantization="none"` by default) and requires no extra checkpoint files or `torchao` dependency. The NVFP4 dispatcher in `sensenova_decision/fast_runtime/quantization/nvfp4.py` uses an extensible SM backend registry (`NVFP4BackendSpec`, `register_nvfp4_backend`, `resolve_nvfp4_backend`, `list_registered_nvfp4_backends`) with NVIDIA Blackwell `sm_120` registered out of the box, while `DirectFP8Linear` supports `sm_89+` GPUs; additional SM architectures can be registered without modifying `Predictor`, CLI, HTTP, `policy.py`, or `fusion.py`. See the [Blackwell NVFP4 & FP8 Quantization Evaluation Report](nvfp4-quantization-report.md) for full accuracy, calibration, latency, and memory benchmarks, or run `python tests/benchmark_quantization.py --model ./models/SenseNova-Decision-4B` to reproduce locally:
+
+```bash
+# Hardware-aware selection (RTX 5090 sm_120 -> nvfp4_fp8down; sm_89/sm_90 -> fp8; others -> BF16)
+python inference.py --model_path ./models/SenseNova-Decision-4B --quantization auto --input examples/en/text.json
+
+# Explicit Blackwell sm_120 hybrid NVFP4 + FP8 down_proj with HTTP server
+python serve_sensenova_decision.py --safetensors ./models/SenseNova-Decision-4B --quantization nvfp4_fp8down --port 18777
+```
+
+```python
+from sensenova_decision import load_model
+
+predictor = load_model(
+    "./models/SenseNova-Decision-4B",
+    quantization="auto",
+    fast_kernels=True,
+    cuda_graph="lazy",
+)
+```
 
 > **CPU / MPS cold-import and startup-timeout boundaries:** When `--device cpu` or `--device mps` is selected explicitly, SenseNova-Decision's own runtime path (device resolution, executor stream initialization, FLA cache seeding, prefill fusions, and CUDA Graph runner) skips `torch.cuda` probing and CUDA stream creation. However, upstream `transformers` (`Qwen3_5Model`) may still query `torch.cuda.is_available()` once on initial module import in a fresh Python process. In `serve_sensenova_decision.py`, the executor's `startup_timeout` (`30 s` default) bounds worker-thread creation and CUDA stream initialization only; external supervisors should budget separately for full `model.safetensors` weight loading and optional `auto` graph pre-capture.
 
