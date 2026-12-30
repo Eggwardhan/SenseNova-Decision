@@ -171,18 +171,19 @@ def _fused_decoder_rmsnorm_forward(self_norm: Any, x: Any) -> Any:
             rows = int(x.numel() // width)
             if rows == 0:
                 return x
-            out = torch.empty_like(x)
-            block = triton.next_power_of_2(width)
-            warps = 8 if block >= 4096 else 4
-            _qwen35_rmsnorm_1pw_kernel[(rows,)](
-                x,
-                self_norm.weight,
-                out,
-                width=width,
-                eps=float(self_norm.eps),
-                block=block,
-                num_warps=warps,
-            )
+            with torch.cuda.device(x.device):
+                out = torch.empty_like(x)
+                block = triton.next_power_of_2(width)
+                warps = 8 if block >= 4096 else 4
+                _qwen35_rmsnorm_1pw_kernel[(rows,)](
+                    x,
+                    self_norm.weight,
+                    out,
+                    width=width,
+                    eps=float(self_norm.eps),
+                    block=block,
+                    num_warps=warps,
+                )
             return out
     return self_norm._sensenova_orig_rmsnorm_forward(x)
 
@@ -215,15 +216,16 @@ def _packed_swiglu_ffn_forward(self_mlp: Any, x: Any) -> Any:
         empty_mid = torch.empty((*x.shape[:-1], width), device=x.device, dtype=x.dtype)
         return self_mlp.down_proj(empty_mid)
 
-    gu = F.linear(x, packed)
-    out = torch.empty((*x.shape[:-1], width), device=x.device, dtype=x.dtype)
-    _packed_swiglu_kernel[(tokens, triton.cdiv(width, 1024))](
-        gu,
-        out,
-        width=width,
-        block=1024,
-        num_warps=4,
-    )
+    with torch.cuda.device(x.device):
+        gu = F.linear(x, packed)
+        out = torch.empty((*x.shape[:-1], width), device=x.device, dtype=x.dtype)
+        _packed_swiglu_kernel[(tokens, triton.cdiv(width, 1024))](
+            gu,
+            out,
+            width=width,
+            block=1024,
+            num_warps=4,
+        )
     return self_mlp.down_proj(out)
 
 
@@ -341,6 +343,8 @@ def install_fast_prefill(
             pass
 
     installed = ffn_count > 0 or norm_count > 0
+    if installed:
+        setattr(root_model, "_fast_prefill_installed", True)
     return {
         "installed": installed,
         "reason": "installed" if installed else "no_eligible_layers",
@@ -390,4 +394,6 @@ def uninstall_fast_prefill(root_model: Any) -> dict[str, int]:
                 norm_mod.forward = norm_mod._sensenova_orig_rmsnorm_forward
                 delattr(norm_mod, "_sensenova_orig_rmsnorm_forward")
                 norm_restored += 1
+    if hasattr(root_model, "_fast_prefill_installed"):
+        setattr(root_model, "_fast_prefill_installed", False)
     return {"ffn_restored": ffn_restored, "norm_restored": norm_restored}

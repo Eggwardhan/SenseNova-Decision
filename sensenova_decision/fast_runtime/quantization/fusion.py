@@ -13,6 +13,7 @@ mutating private prefill buffers or monkey-patched attributes.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import threading
 import types
@@ -64,6 +65,16 @@ else:
     _fused_swiglu_kernel = None
 
 
+def _cuda_device_context(device: Any):
+    """Return ``torch.cuda.device(dev)`` for CUDA devices, otherwise ``nullcontext()``."""
+    if torch is None or device is None:
+        return nullcontext()
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return nullcontext()
+    return torch.cuda.device(dev)
+
+
 def apply_fused_swiglu(gate_up: Any, width: int) -> Any:
     """Compute ``silu(gate) * up`` from a concatenated ``[..., 2 * width]`` tensor."""
     if (
@@ -76,18 +87,19 @@ def apply_fused_swiglu(gate_up: Any, width: int) -> Any:
     ):
         tokens = int(gate_up.numel() // (2 * width))
         if 0 < tokens <= MAX_FUSED_SWIGLU_TOKENS:
-            out = torch.empty(
-                (*gate_up.shape[:-1], width),
-                device=gate_up.device,
-                dtype=gate_up.dtype,
-            )
-            _fused_swiglu_kernel[(tokens, triton.cdiv(width, _SWIGLU_BLOCK))](
-                gate_up,
-                out,
-                width=width,
-                block=_SWIGLU_BLOCK,
-                num_warps=4,
-            )
+            with _cuda_device_context(gate_up.device):
+                out = torch.empty(
+                    (*gate_up.shape[:-1], width),
+                    device=gate_up.device,
+                    dtype=gate_up.dtype,
+                )
+                _fused_swiglu_kernel[(tokens, triton.cdiv(width, _SWIGLU_BLOCK))](
+                    gate_up,
+                    out,
+                    width=width,
+                    block=_SWIGLU_BLOCK,
+                    num_warps=4,
+                )
             return out
     gate, up = gate_up.split(width, dim=-1)
     return F.silu(gate) * up
@@ -365,6 +377,84 @@ def clear_fusion_caches(root_model: Any) -> int:
     return cleared
 
 
+def _has_fast_prefill_installed(root_model: Any) -> bool:
+    if getattr(root_model, "_fast_prefill_installed", False):
+        return True
+    if hasattr(root_model, "modules"):
+        for mod in root_model.modules():
+            if (
+                hasattr(mod, "packed_gate_up")
+                or "packed_gate_up" in getattr(mod, "_buffers", {})
+                or hasattr(mod, "_sensenova_orig_mlp_forward")
+                or hasattr(mod, "_sensenova_orig_rmsnorm_forward")
+            ):
+                return True
+    return False
+
+
+def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
+    candidates = [root_model]
+    inner = getattr(root_model, "model", None)
+    if inner is not None and inner is not root_model:
+        candidates.append(inner)
+    for obj in candidates:
+        runner = getattr(obj, "_graph_runner", None)
+        if runner is None:
+            continue
+        if getattr(runner, "_slots", None):
+            return True
+        stats = getattr(runner, "stats", None)
+        if stats is not None and (
+            getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
+        ):
+            return True
+    return False
+
+
+def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
+    if getattr(root_model, "_quantization_active", False):
+        return True
+    if hasattr(root_model, "modules"):
+        for mod in root_model.modules():
+            if getattr(mod, "_is_quantized_linear", False) or isinstance(
+                getattr(mod, "_cache", None), _SplitSliceCache
+            ):
+                return True
+    for layer in _resolve_decoder_layers(root_model):
+        mlp = getattr(layer, "mlp", None)
+        if mlp is not None and (
+            hasattr(mlp, "gate_up_proj") or hasattr(mlp, "_orig_unfused_mlp_forward")
+        ):
+            return True
+        sa = getattr(layer, "self_attn", None)
+        if sa is not None and hasattr(sa, "qkv_proj"):
+            return True
+        la = getattr(layer, "linear_attn", None)
+        if la is not None and hasattr(la, "in_proj_qkvz"):
+            return True
+    return False
+
+
+def assert_model_ready_for_quantization(root_model: Any) -> None:
+    """Fail closed before any in-place mutation if prefill, CUDA Graphs, or quantization is active."""
+    if _has_fast_prefill_installed(root_model):
+        raise RuntimeError(
+            "Quantization must be applied at model initialization before installing fast prefill "
+            "optimizations (install_fast_prefill). Uninstall fast prefill or pass quantization=... "
+            "to load_model()/Predictor() instead."
+        )
+    if _has_active_or_captured_graph_runner(root_model):
+        raise RuntimeError(
+            "Quantization must be applied at model initialization before attaching or capturing "
+            "CUDA Graphs. Pass quantization=... to load_model()/Predictor() instead."
+        )
+    if _has_existing_quantization_or_fusion(root_model):
+        raise RuntimeError(
+            "Model has already been quantized or projection-fused; duplicate in-place quantization "
+            "is not supported."
+        )
+
+
 def fuse_decision_model_projections(
     root_model: Any,
     *,
@@ -375,6 +465,8 @@ def fuse_decision_model_projections(
     """Fuse MLP Gate+Up, Full-Attn QKV, and GDN QKV+Z projections in-place prior to quantization."""
     if torch is None or nn is None:
         return FusionSummary()
+
+    assert_model_ready_for_quantization(root_model)
 
     summary = FusionSummary()
     layers = _resolve_decoder_layers(root_model)
@@ -397,14 +489,15 @@ def fuse_decision_model_projections(
                         and g.out_features == u.out_features
                     ):
                         inter = g.out_features
-                        fused = nn.Linear(
-                            g.in_features,
-                            2 * inter,
-                            bias=False,
-                            device=g.weight.device,
-                            dtype=g.weight.dtype,
-                        )
-                        fused.weight.data.copy_(torch.cat((g.weight.data, u.weight.data), dim=0))
+                        with _cuda_device_context(g.weight.device):
+                            fused = nn.Linear(
+                                g.in_features,
+                                2 * inter,
+                                bias=False,
+                                device=g.weight.device,
+                                dtype=g.weight.dtype,
+                            )
+                            fused.weight.data.copy_(torch.cat((g.weight.data, u.weight.data), dim=0))
                         mlp.gate_up_proj = fused
                         mlp._fused_intermediate_size = inter
                         del mlp.gate_proj
@@ -421,16 +514,17 @@ def fuse_decision_model_projections(
                     vp = getattr(sa, "v_proj", None)
                     if qp is not None and kp is not None and vp is not None and _can_fuse_linears((qp, kp, vp)):
                         q_out, k_out, v_out = qp.out_features, kp.out_features, vp.out_features
-                        fused = nn.Linear(
-                            qp.in_features,
-                            q_out + k_out + v_out,
-                            bias=False,
-                            device=qp.weight.device,
-                            dtype=qp.weight.dtype,
-                        )
-                        fused.weight.data.copy_(
-                            torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0)
-                        )
+                        with _cuda_device_context(qp.weight.device):
+                            fused = nn.Linear(
+                                qp.in_features,
+                                q_out + k_out + v_out,
+                                bias=False,
+                                device=qp.weight.device,
+                                dtype=qp.weight.dtype,
+                            )
+                            fused.weight.data.copy_(
+                                torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0)
+                            )
                         sa.qkv_proj = fused
                         _install_split_slices(
                             sa,
@@ -447,14 +541,15 @@ def fuse_decision_model_projections(
                     pz = getattr(la, "in_proj_z", None)
                     if pqkv is not None and pz is not None and _can_fuse_linears((pqkv, pz)):
                         qkv_out, z_out = pqkv.out_features, pz.out_features
-                        fused = nn.Linear(
-                            pqkv.in_features,
-                            qkv_out + z_out,
-                            bias=False,
-                            device=pqkv.weight.device,
-                            dtype=pqkv.weight.dtype,
-                        )
-                        fused.weight.data.copy_(torch.cat((pqkv.weight.data, pz.weight.data), dim=0))
+                        with _cuda_device_context(pqkv.weight.device):
+                            fused = nn.Linear(
+                                pqkv.in_features,
+                                qkv_out + z_out,
+                                bias=False,
+                                device=pqkv.weight.device,
+                                dtype=pqkv.weight.dtype,
+                            )
+                            fused.weight.data.copy_(torch.cat((pqkv.weight.data, pz.weight.data), dim=0))
                         la.in_proj_qkvz = fused
                         _install_split_slices(
                             la,

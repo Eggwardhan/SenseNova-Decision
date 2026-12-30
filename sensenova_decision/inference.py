@@ -1,6 +1,6 @@
 """Load the fixed Decision-4B architecture and reuse it across requests."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 from pathlib import Path
 import threading
@@ -333,11 +333,14 @@ class Predictor:
 
             raw_answers = {}
             tokens = 0
-            for qid, question in encoded_questions:
-                tokens += question.inputs["input_ids"].numel()
-                raw_answers[qid] = self.model(
-                    question, encode_payload["questions"][qid].get("criteria")
-                )
+            run_device = _infer_model_device(self.model)
+            cuda_ctx = torch.cuda.device(run_device) if run_device.type == "cuda" else nullcontext()
+            with cuda_ctx:
+                for qid, question in encoded_questions:
+                    tokens += question.inputs["input_ids"].numel()
+                    raw_answers[qid] = self.model(
+                        question, encode_payload["questions"][qid].get("criteria")
+                    )
             answers, profile_meta = self.calibrator.apply_answers_with_meta(
                 raw_answers, profile=effective_profile
             )

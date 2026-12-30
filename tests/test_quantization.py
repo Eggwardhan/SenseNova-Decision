@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import gc
+import importlib.util
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
-import torch
-from torch import nn
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_TRANSFORMERS = importlib.util.find_spec("transformers") is not None
+HAS_PIL = importlib.util.find_spec("PIL") is not None
+
+if HAS_TORCH:
+    import torch
+    from torch import nn
+else:  # pragma: no cover
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
 
 from sensenova_decision.fast_runtime import (
     DEFAULT_QUANTIZATION_MODE,
@@ -20,6 +29,7 @@ from sensenova_decision.fast_runtime.quantization import (
     BlackwellNVFP4Linear,
     DirectFP8Linear,
     NVFP4BackendSpec,
+    QuantizationCapabilityError,
     QuantizationPolicy,
     apply_quantization,
     audit_protected_heads,
@@ -37,7 +47,7 @@ from sensenova_decision.fast_runtime.quantization import (
 )
 
 
-def _build_aligned_decision_model():
+def _build_aligned_decision_model(layer_types=("linear_attention", "full_attention")):
     from sensenova_decision.model import DecisionModel
 
     backbone = {
@@ -51,11 +61,11 @@ def _build_aligned_decision_model():
             "vocab_size": 256,
             "hidden_size": 128,
             "intermediate_size": 256,
-            "num_hidden_layers": 2,
+            "num_hidden_layers": len(layer_types),
             "num_attention_heads": 4,
             "num_key_value_heads": 2,
             "head_dim": 32,
-            "layer_types": ["linear_attention", "full_attention"],
+            "layer_types": list(layer_types),
             "linear_conv_kernel_dim": 4,
             "linear_key_head_dim": 32,
             "linear_num_key_heads": 2,
@@ -193,6 +203,7 @@ class QuantizationPolicyTests(unittest.TestCase):
         self.assertFalse(unaligned)
         self.assertTrue(reason2.startswith("unaligned:"))
 
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
     def test_audit_protected_heads_checks_params_buffers_and_final_norm(self):
         model = _build_aligned_decision_model()
         clean = audit_protected_heads(model)
@@ -236,6 +247,7 @@ class QuantizationPolicyTests(unittest.TestCase):
         self.assertIn("no_protected_heads_found", empty_audit["violations"])
 
 
+@unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
 class QuantizedModuleApplyProtectionTests(unittest.TestCase):
     def test_apply_preserves_nvfp4_and_fp8_buffer_dtypes_and_values(self):
         lin_fp4 = nn.Linear(128, 64, bias=True, dtype=torch.bfloat16)
@@ -334,6 +346,7 @@ class QuantizedModuleApplyProtectionTests(unittest.TestCase):
 
 
 class CapabilityProbeAndFallbackTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is required")
     def test_probe_succeeds_without_torchao_installed(self):
         # Regression test for early-return bug when torchao is absent.
         with (
@@ -402,6 +415,7 @@ class CapabilityProbeAndFallbackTests(unittest.TestCase):
         self.assertEqual(fb_mode, "none")
         self.assertIn("fallback_bf16", fb_reason)
 
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is required")
     def test_triton_runtime_guards_reject_cpu_and_wrong_dtype(self):
         x_cpu = torch.randn(16, 128, dtype=torch.bfloat16)
         with self.assertRaises(RuntimeError):
@@ -415,6 +429,7 @@ class CapabilityProbeAndFallbackTests(unittest.TestCase):
 
 
 class FusionAndPredictorIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
     def test_projection_fusion_equivalence_and_partial_slice_cache_cleanup(self):
         model = _build_aligned_decision_model()
         torch.manual_seed(0)
@@ -468,6 +483,7 @@ class FusionAndPredictorIntegrationTests(unittest.TestCase):
         self.assertGreaterEqual(cleared, 2)
         self.assertIsNone(sa.q_proj._cache.fused_out)
 
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
     def test_predictor_cpu_auto_fallback_and_explicit_fail_closed(self):
         from sensenova_decision.inference import Predictor
 
@@ -525,6 +541,7 @@ class FusionAndPredictorIntegrationTests(unittest.TestCase):
 
 
 class OfflineNumericalFidelityAndBenchmarkHarnessTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is required")
     def test_nvfp4_and_fp8_weight_roundtrip_fidelity_bounds_cpu(self):
         from sensenova_decision.fast_runtime.quantization.nvfp4 import _quantize_nvfp4_weight_torch
 
@@ -565,6 +582,7 @@ class OfflineNumericalFidelityAndBenchmarkHarnessTests(unittest.TestCase):
         self.assertGreater(nv_cos, 0.990, f"NVFP4 cosine too low: {nv_cos}")
         self.assertLess(nv_rel_mae, 0.14, f"NVFP4 relative MAE too high: {nv_rel_mae}")
 
+    @unittest.skipUnless(HAS_PIL, "Pillow is required for synthetic benchmark image")
     def test_benchmark_quantization_builtin_suite_and_alignment_math(self):
         import tempfile
         from pathlib import Path
@@ -627,6 +645,7 @@ class OfflineNumericalFidelityAndBenchmarkHarnessTests(unittest.TestCase):
                 bq.load_jsonl_dataset(bad_ds)
 
 
+@unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
 class SMBackendRegistryAndR1RegressionTests(unittest.TestCase):
     def test_sm_backend_registry_default_custom_and_fallback(self):
         import sensenova_decision.fast_runtime.quantization.nvfp4 as nv_mod
@@ -811,6 +830,706 @@ class SMBackendRegistryAndR1RegressionTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as pool:
             results = list(pool.map(_worker, [101, 202, 303, 404]))
         self.assertTrue(all(results))
+
+
+class ReviewSafetyGuardsTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_init_only_guards_reject_prefill_captured_graphs_and_duplicate_quantization_losslessly(self):
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.fused_ops import install_fast_prefill
+        from sensenova_decision.inference import Predictor
+        from sensenova_decision.processing import EncodedQuestion
+
+        class _StubProcessor:
+            def encode(self, payload):
+                input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                attention_mask = torch.ones_like(input_ids)
+                for qid in payload["questions"]:
+                    yield (
+                        qid,
+                        EncodedQuestion(
+                            kind="choice",
+                            keys=("a", "b"),
+                            inputs={"input_ids": input_ids, "attention_mask": attention_mask},
+                            positions=None,
+                            duration=None,
+                        ),
+                    )
+
+        payload = {
+            "state": "init-only guard verification",
+            "questions": {
+                "q1": {
+                    "type": "choice",
+                    "instructions": "Pick one",
+                    "criteria": {"a": "Option A", "b": "Option B"},
+                }
+            },
+        }
+        fake_fp8_caps = {
+            "cuda_available": True,
+            "triton_available": True,
+            "sm": [12, 0],
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {},
+        }
+
+        # Case A: Fast prefill already installed -> rejected with zero mutation, Predictor stays healthy
+        model_prefill = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_prefill.eval()
+        pred_prefill = Predictor(
+            model_prefill,
+            _StubProcessor(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        )
+        try:
+            prefill_info = install_fast_prefill(model_prefill, allow_cpu_for_testing=True)
+            self.assertTrue(prefill_info["installed"])
+            baseline_out = pred_prefill.predict(payload)
+
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_fp8_caps,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "fast prefill"):
+                    apply_quantization(model_prefill, mode="fp8", device="cpu")
+                with self.assertRaisesRegex(RuntimeError, "fast prefill"):
+                    apply_quantization(model_prefill, mode="auto", device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "fast prefill"):
+                fuse_decision_model_projections(model_prefill)
+
+            self.assertFalse(getattr(model_prefill, "_quantization_active", False))
+            self.assertFalse(any(is_quantized_linear(m) for m in model_prefill.modules()))
+            self.assertTrue(hasattr(model_prefill.model.language_model.layers[0].mlp, "packed_gate_up"))
+
+            after_out = pred_prefill.predict(payload)
+            self.assertEqual(after_out, baseline_out)
+            # Lifecycle cast must also remain healthy (no missing .weight error)
+            model_prefill.bfloat16()
+            model_prefill.to(torch.float32)
+            post_cast_out = pred_prefill.predict(payload)
+            self.assertAlmostEqual(
+                post_cast_out["answers"]["q1"]["probabilities"]["a"],
+                baseline_out["answers"]["q1"]["probabilities"]["a"],
+                places=2,
+            )
+        finally:
+            pred_prefill.close()
+
+        # Case B: Captured CUDA Graph slots -> rejected with zero mutation, Predictor stays healthy
+        model_graph = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_graph.eval()
+        pred_graph = Predictor(
+            model_graph,
+            _StubProcessor(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        )
+        try:
+            runner = BucketedCUDAGraphRunner(
+                model_graph.model,
+                mode="lazy",
+                buckets=(16, 32),
+                allow_cpu_simulation=True,
+            )
+            pred_graph.graph_runner = runner
+            model_graph._graph_runner = runner
+            baseline_graph_out = pred_graph.predict(payload)
+            self.assertGreater(len(runner._slots), 0)
+            self.assertGreater(len(runner.stats.captured_buckets), 0)
+            hits_before = runner.stats.graph_hits
+
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_fp8_caps,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                    apply_quantization(model_graph, mode="fp8", device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                fuse_decision_model_projections(model_graph)
+
+            self.assertFalse(getattr(model_graph, "_quantization_active", False))
+            self.assertFalse(any(is_quantized_linear(m) for m in model_graph.modules()))
+            after_graph_out = pred_graph.predict(payload)
+            self.assertEqual(after_graph_out, baseline_graph_out)
+            self.assertGreater(runner.stats.graph_hits, hits_before)
+        finally:
+            pred_graph.close()
+
+        # Case C: Duplicate quantization -> rejected with zero mutation, module identities unchanged
+        model_dup = _build_aligned_decision_model()
+        model_dup.eval()
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=fake_fp8_caps,
+        ):
+            first_rep = apply_quantization(model_dup, mode="fp8", device="cpu")
+            self.assertTrue(first_rep.enabled)
+            before_ids = {name: id(mod) for name, mod in model_dup.named_modules()}
+            with self.assertRaisesRegex(RuntimeError, "already been quantized"):
+                apply_quantization(model_dup, mode="fp8", device="cpu")
+            with self.assertRaisesRegex(RuntimeError, "already been quantized"):
+                apply_quantization(model_dup, mode="nvfp4", device="cpu")
+        with self.assertRaisesRegex(RuntimeError, "already been quantized"):
+            fuse_decision_model_projections(model_dup)
+        after_ids = {name: id(mod) for name, mod in model_dup.named_modules()}
+        self.assertEqual(after_ids, before_ids)
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is required")
+    def test_cuda_device_binding_targets_model_device_and_restores_current_device(self):
+        import sensenova_decision.fast_runtime.quantization.fusion as fusion_mod
+        import sensenova_decision.fast_runtime.quantization.nvfp4 as nv_mod
+
+        current_dev = [0]
+        entered_devices: list[int] = []
+        observed_probe_devices: list[tuple[str, int, Any]] = []
+
+        class _FakeCudaDeviceCtx:
+            def __init__(self, dev):
+                d = torch.device(dev)
+                self._target = current_dev[0] if d.index is None else int(d.index)
+                self._prev = None
+
+            def __enter__(self):
+                self._prev = current_dev[0]
+                current_dev[0] = self._target
+                entered_devices.append(self._target)
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                current_dev[0] = self._prev
+                return False
+
+        def _fake_capability(idx):
+            # Device 0 is sm_80 (unsupported), Device 1 is sm_120 (supported)
+            return (12, 0) if int(idx) == 1 else (8, 0)
+
+        def _fake_sync(dev=None):
+            d = torch.device(dev) if dev is not None else torch.device("cuda", current_dev[0])
+            observed_probe_devices.append(("sync", current_dev[0], d))
+            self.assertEqual(current_dev[0], 1)
+            self.assertEqual(d, torch.device("cuda:1"))
+
+        def _fake_empty_cache():
+            observed_probe_devices.append(("empty_cache", current_dev[0], None))
+            self.assertEqual(current_dev[0], 1)
+
+        def _fake_nvfp4_probe(dev):
+            observed_probe_devices.append(("nvfp4_probe", current_dev[0], torch.device(dev)))
+            self.assertEqual(current_dev[0], 1)
+            self.assertEqual(torch.device(dev), torch.device("cuda:1"))
+            return True, "ok:mock_sm120_dev1"
+
+        class _FakeCudaTensor:
+            def __init__(self, t: torch.Tensor, dev_idx: int = 1):
+                self._t = t
+                self.device = torch.device(f"cuda:{dev_idx}")
+                self.is_cuda = True
+                self.dtype = t.dtype
+                self.ndim = t.ndim
+                self.shape = t.shape
+
+            def stride(self, dim):
+                return self._t.stride(dim)
+
+            def numel(self):
+                return self._t.numel()
+
+            def is_contiguous(self):
+                return True
+
+            def contiguous(self):
+                return self
+
+            def reshape(self, *shape):
+                return _FakeCudaTensor(self._t.reshape(*shape), self.device.index)
+
+        orig_spec = resolve_nvfp4_backend((12, 0))
+        patched_spec = NVFP4BackendSpec(
+            sm_arch=(12, 0),
+            name=orig_spec.name,
+            linear_cls=orig_spec.linear_cls,
+            quantize_fn=orig_spec.quantize_fn,
+            fused_swiglu_quantize_fn=orig_spec.fused_swiglu_quantize_fn,
+            probe_fn=_fake_nvfp4_probe,
+        )
+
+        # 1. probe_quantization_capabilities("cuda:1") binds to device 1 and restores current_device == 0
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+            patch("torch.cuda.get_device_capability", side_effect=_fake_capability),
+            patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+            patch("torch.cuda.synchronize", side_effect=_fake_sync),
+            patch.object(nv_mod, "triton", object()),
+            patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+            patch.dict(nv_mod._NVFP4_BACKENDS, {(12, 0): patched_spec}),
+            patch.object(
+                nv_mod,
+                "nn",
+                type(
+                    "_StubNN",
+                    (),
+                    {
+                        "Linear": staticmethod(
+                            lambda i, o, bias=False, device=None, dtype=None: (
+                                observed_probe_devices.append(
+                                    ("fp8_probe_linear", current_dev[0], torch.device(device))
+                                )
+                                or nn.Linear(i, o, bias=bias, dtype=dtype)
+                            )
+                        )
+                    },
+                ),
+            ),
+            patch.object(
+                DirectFP8Linear,
+                "from_linear",
+                classmethod(
+                    lambda cls, lin: (
+                        observed_probe_devices.append(("fp8_from_linear", current_dev[0], None))
+                        or (lambda x: torch.ones(32, 256, dtype=torch.bfloat16))
+                    )
+                ),
+            ),
+            patch("torch.randn", side_effect=lambda *a, device=None, dtype=None: torch.ones(*a, dtype=dtype or torch.float32)),
+        ):
+            caps = probe_quantization_capabilities("cuda:1", run_kernel_probe=True)
+            self.assertEqual(current_dev[0], 0)
+            self.assertEqual(caps["device"], "cuda:1")
+            self.assertEqual(caps["sm"], [12, 0])
+            self.assertTrue(caps["nvfp4_supported"])
+            self.assertTrue(caps["fp8_supported"])
+            self.assertTrue(any(tag == "nvfp4_probe" and idx == 1 for tag, idx, _ in observed_probe_devices))
+            self.assertTrue(any(tag == "fp8_probe_linear" and idx == 1 for tag, idx, _ in observed_probe_devices))
+            self.assertTrue(any(tag == "sync" and idx == 1 for tag, idx, _ in observed_probe_devices))
+
+        # 2. Triton quant wrappers and apply_fused_swiglu bind to input tensor's cuda:1 and restore 0
+        kernel_launch_devices: list[tuple[str, int]] = []
+
+        class _FakeTriton:
+            @staticmethod
+            def cdiv(a, b):
+                return (a + b - 1) // b
+
+            @staticmethod
+            def next_power_of_2(x):
+                return 1 << (x - 1).bit_length()
+
+        class _FakeKernel:
+            def __init__(self, tag):
+                self._tag = tag
+
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    kernel_launch_devices.append((self._tag, current_dev[0]))
+                    self.assert_eq_1()
+
+                return _launch
+
+            def assert_eq_1(self):
+                if current_dev[0] != 1:
+                    raise AssertionError(f"Expected current_device==1 during {self._tag}, got {current_dev[0]}")
+
+        fake_x = _FakeCudaTensor(torch.ones(16, 128, dtype=torch.bfloat16), dev_idx=1)
+        fake_gu = _FakeCudaTensor(torch.ones(16, 256, dtype=torch.bfloat16), dev_idx=1)
+
+        orig_zeros = torch.zeros
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+            patch("torch.cuda.get_device_capability", side_effect=_fake_capability),
+            patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+            patch.object(nv_mod, "triton", _FakeTriton),
+            patch.object(fusion_mod, "triton", _FakeTriton),
+            patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+            patch.object(nv_mod, "_nvfp4_quant_swizzle_kernel", _FakeKernel("nvfp4_quant")),
+            patch.object(nv_mod, "_fused_swiglu_to_nvfp4_kernel", _FakeKernel("swiglu_nvfp4")),
+            patch.object(fusion_mod, "_fused_swiglu_kernel", _FakeKernel("fused_swiglu")),
+            patch("torch.empty", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+            patch("torch.zeros", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+        ):
+            triton_quantize_nvfp4_cuda(fake_x)
+            self.assertEqual(current_dev[0], 0)
+            triton_fused_swiglu_to_nvfp4_cuda(fake_gu, 128)
+            self.assertEqual(current_dev[0], 0)
+            fusion_mod.apply_fused_swiglu(fake_gu, 128)
+            self.assertEqual(current_dev[0], 0)
+
+        self.assertEqual(
+            kernel_launch_devices,
+            [("nvfp4_quant", 1), ("swiglu_nvfp4", 1), ("fused_swiglu", 1)],
+        )
+
+        # 2b. DirectFP8Linear.forward and BlackwellNVFP4Linear.forward bind _scaled_mm & kernels to cuda:1
+        linear_exec_devices: list[tuple[str, int]] = []
+
+        def _fake_scaled_mm(*args, **kwargs):
+            linear_exec_devices.append(("scaled_mm", current_dev[0]))
+            self.assertEqual(current_dev[0], 1)
+            return torch.ones((16, 64), dtype=torch.bfloat16)
+
+        fp8_mod = DirectFP8Linear.from_linear(nn.Linear(128, 64, bias=False, dtype=torch.bfloat16))
+        nv_mod_inst = BlackwellNVFP4Linear.from_linear(nn.Linear(128, 64, bias=False, dtype=torch.bfloat16))
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+            patch("torch.cuda.get_device_capability", side_effect=_fake_capability),
+            patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+            patch.object(nv_mod, "triton", _FakeTriton),
+            patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+            patch.object(nv_mod, "_fp8_rowwise_quant_kernel", _FakeKernel("fp8_quant")),
+            patch.object(nv_mod, "_nvfp4_quant_swizzle_kernel", _FakeKernel("nvfp4_linear_quant")),
+            patch("torch._scaled_mm", side_effect=_fake_scaled_mm),
+            patch("torch.empty", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+            patch("torch.zeros", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+        ):
+            out_fp8 = fp8_mod(fake_x)
+            self.assertEqual(current_dev[0], 0)
+            self.assertEqual(tuple(out_fp8.shape), (16, 64))
+            out_nv = nv_mod_inst(fake_x)
+            self.assertEqual(current_dev[0], 0)
+            self.assertEqual(tuple(out_nv.shape), (16, 64))
+
+        self.assertEqual(linear_exec_devices, [("scaled_mm", 1), ("scaled_mm", 1)])
+        self.assertEqual(
+            kernel_launch_devices[-2:],
+            [("fp8_quant", 1), ("nvfp4_linear_quant", 1)],
+        )
+
+        # 3. Current device is still strictly restored to 0 even when a kernel raises
+        class _FailingKernel:
+            def __getitem__(self, grid):
+                def _launch(*args, **kwargs):
+                    assert current_dev[0] == 1
+                    raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+                return _launch
+
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+            patch("torch.cuda.get_device_capability", side_effect=_fake_capability),
+            patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+            patch.object(nv_mod, "triton", _FakeTriton),
+            patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+            patch.object(nv_mod, "_nvfp4_quant_swizzle_kernel", _FailingKernel()),
+            patch("torch.empty", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+            patch("torch.zeros", side_effect=lambda shape, device=None, dtype=None: orig_zeros(shape, dtype=dtype)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "illegal memory access"):
+                triton_quantize_nvfp4_cuda(fake_x)
+            self.assertEqual(current_dev[0], 0)
+
+        # 4. fused_ops prefill kernels bind output allocation & launch to x.device (cuda:1) and restore 0
+        import sensenova_decision.fast_runtime.fused_ops as fused_ops_mod
+
+        fused_alloc_devices: list[tuple[str, int]] = []
+
+        def _fake_empty_like(t, *args, **kwargs):
+            fused_alloc_devices.append(("empty_like", current_dev[0]))
+            self.assertEqual(current_dev[0], 1)
+            return orig_zeros(t.shape, dtype=t.dtype)
+
+        def _fake_fused_empty(shape, device=None, dtype=None):
+            fused_alloc_devices.append(("empty", current_dev[0]))
+            self.assertEqual(current_dev[0], 1)
+            return orig_zeros(shape, dtype=dtype)
+
+        def _fake_f_linear(inp, weight):
+            fused_alloc_devices.append(("f_linear", current_dev[0]))
+            self.assertEqual(current_dev[0], 1)
+            return _FakeCudaTensor(orig_zeros((16, 256), dtype=torch.bfloat16), dev_idx=1)
+
+        fake_norm = type(
+            "_FakeNorm",
+            (),
+            {
+                "weight": _FakeCudaTensor(torch.ones(128, dtype=torch.bfloat16), dev_idx=1),
+                "eps": 1e-6,
+            },
+        )()
+        fake_mlp = type(
+            "_FakeMLP",
+            (),
+            {
+                "packed_gate_up": _FakeCudaTensor(torch.ones(256, 128, dtype=torch.bfloat16), dev_idx=1),
+                "down_proj": staticmethod(lambda h: h),
+            },
+        )()
+        with (
+            patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+            patch("torch.empty_like", side_effect=_fake_empty_like),
+            patch("torch.empty", side_effect=_fake_fused_empty),
+            patch.object(fused_ops_mod, "triton", _FakeTriton),
+            patch.object(fused_ops_mod, "_qwen35_rmsnorm_1pw_kernel", _FakeKernel("rmsnorm_1pw")),
+            patch.object(fused_ops_mod, "_packed_swiglu_kernel", _FakeKernel("packed_swiglu")),
+            patch.object(fused_ops_mod, "_packed_views_in_sync", return_value=True),
+            patch.object(fused_ops_mod.F, "linear", side_effect=_fake_f_linear),
+        ):
+            rmsnorm_out = fused_ops_mod._fused_decoder_rmsnorm_forward(fake_norm, fake_x)
+            self.assertEqual(current_dev[0], 0)
+            self.assertEqual(tuple(rmsnorm_out.shape), (16, 128))
+            ffn_out = fused_ops_mod._packed_swiglu_ffn_forward(fake_mlp, fake_x)
+            self.assertEqual(current_dev[0], 0)
+            self.assertEqual(tuple(ffn_out.shape), (16, 128))
+
+        self.assertEqual(
+            fused_alloc_devices,
+            [("empty_like", 1), ("f_linear", 1), ("empty", 1)],
+        )
+        self.assertEqual(
+            kernel_launch_devices[-2:],
+            [("rmsnorm_1pw", 1), ("packed_swiglu", 1)],
+        )
+
+        # 5. apply_quantization(..., device="cuda:1") triggers empty_cache on device 1 and restores 0
+        if HAS_TRANSFORMERS:
+            from types import SimpleNamespace
+            import sensenova_decision.inference as inference_mod
+            from sensenova_decision.inference import Predictor
+
+            model_dev1 = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+            model_dev1.eval()
+            fake_caps_dev1 = {
+                "device": "cuda:1",
+                "cuda_available": True,
+                "sm": [12, 0],
+                "triton_available": True,
+                "fp4_dtype_available": True,
+                "fp8_dtype_available": True,
+                "nvfp4_supported": True,
+                "nvfp4_reason": "ok:mock_sm120_dev1",
+                "fp8_supported": True,
+                "fp8_reason": "ok:mock_fp8_dev1",
+                "registered_nvfp4_backends": ["sm_120"],
+            }
+            observed_probe_devices.clear()
+            with (
+                patch("torch.cuda.is_available", return_value=True),
+                patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+                patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+                patch("torch.cuda.empty_cache", side_effect=_fake_empty_cache),
+                patch.object(
+                    nv_mod,
+                    "probe_quantization_capabilities",
+                    side_effect=lambda dev, run_kernel_probe=True: (
+                        observed_probe_devices.append(("apply_probe", current_dev[0], torch.device(dev)))
+                        or fake_caps_dev1
+                    ),
+                ),
+            ):
+                rep_dev1 = apply_quantization(
+                    model_dev1,
+                    mode="fp8",
+                    device="cuda:1",
+                    fuse_projections=True,
+                    run_kernel_probe=True,
+                )
+            self.assertEqual(current_dev[0], 0)
+            self.assertTrue(rep_dev1.enabled)
+            self.assertEqual(rep_dev1.active_mode, "fp8")
+            self.assertTrue(
+                any(tag == "apply_probe" and idx == 1 and dev == torch.device("cuda:1") for tag, idx, dev in observed_probe_devices)
+            )
+            self.assertTrue(
+                any(tag == "empty_cache" and idx == 1 for tag, idx, _ in observed_probe_devices)
+            )
+
+            # 6. Predictor.predict(...) binds forward to model's cuda:1 and restores 0 on normal & error exit
+            pred_forward_devices: list[int] = []
+            should_fail = [False]
+
+            class _FakeCudaModel(nn.Module):
+                def forward(self, question, criteria=None):
+                    pred_forward_devices.append(current_dev[0])
+                    self.assert_eq_1()
+                    if should_fail[0]:
+                        raise RuntimeError("simulated forward error on cuda:1")
+                    return {
+                        "type": "choice",
+                        "choice": "a",
+                        "probabilities": {"a": 0.75, "b": 0.25},
+                        "confidence": 0.75,
+                    }
+
+                @staticmethod
+                def assert_eq_1():
+                    if current_dev[0] != 1:
+                        raise AssertionError(f"Expected current_device==1 during Predictor forward, got {current_dev[0]}")
+
+            class _MiniProcessor:
+                def encode(self, payload):
+                    q = SimpleNamespace(
+                        inputs={"input_ids": torch.ones((1, 8), dtype=torch.long)},
+                        kind="choice",
+                        options=["a", "b"],
+                    )
+                    return [("q1", q)]
+
+            payload = {
+                "state": "dev1 binding test",
+                "questions": {"q1": {"type": "choice", "question": "Pick", "options": ["a", "b"]}},
+            }
+            predictor = Predictor(
+                _FakeCudaModel(),
+                _MiniProcessor(),
+                fast_kernels=False,
+                cuda_graph="off",
+                quantization="none",
+            )
+            try:
+                with (
+                    patch("torch.cuda.current_device", side_effect=lambda: current_dev[0]),
+                    patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
+                    patch.object(inference_mod, "_infer_model_device", return_value=torch.device("cuda:1")),
+                ):
+                    res = predictor.predict(payload)
+                    self.assertEqual(current_dev[0], 0)
+                    self.assertEqual(res["answers"]["q1"]["choice"], "a")
+
+                    should_fail[0] = True
+                    with self.assertRaisesRegex(RuntimeError, "simulated forward error on cuda:1"):
+                        predictor.predict(payload)
+                    self.assertEqual(current_dev[0], 0)
+            finally:
+                predictor.close()
+            self.assertEqual(pred_forward_devices, [1, 1])
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_auto_mode_never_swallows_cuda_execution_failures(self):
+        import sensenova_decision.fast_runtime.quantization.nvfp4 as nv_mod
+
+        class _NoOpDeviceCtx:
+            def __init__(self, dev):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return False
+
+        # Fatal CUDA runtime failures MUST propagate out of probe and apply_quantization(mode="auto")
+        class _MockAcceleratorError(RuntimeError):
+            pass
+
+        accel_cls = getattr(torch, "AcceleratorError", _MockAcceleratorError)
+
+        fatal_errors: list[BaseException] = [
+            RuntimeError("CUDA error: an illegal memory access was encountered"),
+            RuntimeError("CUDA error: device-side assert triggered"),
+            RuntimeError("CUDA error: unspecified launch failure"),
+            RuntimeError("CUDA error: uncorrectable ECC error encountered"),
+            RuntimeError("CUDA error: unknown runtime failure"),
+            RuntimeError("CUBLAS_STATUS_EXECUTION_FAILED"),
+            MemoryError("CUDA out of memory"),
+            accel_cls("CUDA error: an illegal memory access was encountered"),
+            accel_cls("CUDA error: unknown accelerator failure"),
+        ]
+        if hasattr(torch.cuda, "OutOfMemoryError"):
+            fatal_errors.append(torch.cuda.OutOfMemoryError("CUDA out of memory"))
+
+        for err in fatal_errors:
+            with self.subTest(fatal_error=f"{type(err).__name__}:{err}"):
+                model = _build_aligned_decision_model()
+                with (
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.current_device", return_value=0),
+                    patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+                    patch("torch.cuda.device", side_effect=_NoOpDeviceCtx),
+                    patch.object(torch, "AcceleratorError", accel_cls, create=True),
+                    patch.object(nv_mod, "triton", object()),
+                    patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+                    patch.object(
+                        nv_mod,
+                        "nn",
+                        type(
+                            "_BoomNN",
+                            (),
+                            {"Linear": staticmethod(lambda *a, **kw: (_ for _ in ()).throw(err))},
+                        ),
+                    ),
+                ):
+                    with self.assertRaises(type(err)):
+                        probe_quantization_capabilities("cuda:0", run_kernel_probe=True)
+                    with self.assertRaises(type(err)):
+                        apply_quantization(model, mode="auto", device="cuda:0", run_kernel_probe=True)
+
+        # Controlled unsupported-hardware/feature errors MUST safely degrade under mode="auto"
+        capability_errors: list[BaseException] = [
+            QuantizationCapabilityError("unsupported feature on device"),
+            NotImplementedError("_scaled_mm not implemented for float4"),
+            ImportError("triton compiler backend unavailable"),
+            RuntimeError("CUBLAS_STATUS_NOT_SUPPORTED"),
+            RuntimeError(
+                "CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasLtMatmulAlgoGetHeuristic(...)`"
+            ),
+            RuntimeError(
+                "CUDA error: CUBLAS_STATUS_ARCH_MISMATCH when calling `cublasGemmEx(...)`"
+            ),
+            RuntimeError("CUDA error: operation not supported"),
+            RuntimeError("CUDA error: invalid device function"),
+            RuntimeError("CUDA error: no kernel image is available for execution on the device"),
+            accel_cls("CUDA error: no kernel image is available for execution on the device"),
+        ]
+        for err in capability_errors:
+            with self.subTest(capability_error=f"{type(err).__name__}:{err}"):
+                model = _build_aligned_decision_model()
+                with (
+                    patch("torch.cuda.is_available", return_value=True),
+                    patch("torch.cuda.current_device", return_value=0),
+                    patch("torch.cuda.get_device_capability", return_value=(12, 0)),
+                    patch("torch.cuda.device", side_effect=_NoOpDeviceCtx),
+                    patch.object(torch, "AcceleratorError", accel_cls, create=True),
+                    patch.object(nv_mod, "triton", object()),
+                    patch.object(nv_mod, "_DEVICE_CAPABILITY_CACHE", {}),
+                    patch.object(
+                        nv_mod,
+                        "nn",
+                        type(
+                            "_CapNN",
+                            (),
+                            {"Linear": staticmethod(lambda *a, **kw: (_ for _ in ()).throw(err))},
+                        ),
+                    ),
+                ):
+                    caps = probe_quantization_capabilities("cuda:0", run_kernel_probe=True)
+                    self.assertFalse(caps["nvfp4_supported"])
+                    self.assertFalse(caps["fp8_supported"])
+                    rep = apply_quantization(model, mode="auto", device="cuda:0", run_kernel_probe=True)
+                    self.assertFalse(rep.enabled)
+                    self.assertEqual(rep.active_mode, "none")
+                    self.assertIn("fallback_bf16", rep.reason)
+
+    def test_unittest_discover_succeeds_without_torch(self):
+        import os
+
+        if os.environ.get("SENSENOVA_IN_NO_TORCH_SUBPROC") == "1":
+            self.skipTest("Already running inside no-torch subprocess")
+        # Verify test discovery and pure-Python quantization tests succeed when torch is absent.
+        code = (
+            "import importlib.util, sys, unittest\n"
+            "orig_find_spec = importlib.util.find_spec\n"
+            "def _hide_torch(name, package=None):\n"
+            "    if name in ('torch', 'transformers') or name.startswith(('torch.', 'transformers.')):\n"
+            "        return None\n"
+            "    return orig_find_spec(name, package)\n"
+            "importlib.util.find_spec = _hide_torch\n"
+            "sys.modules['torch'] = None\n"
+            "sys.modules['transformers'] = None\n"
+            "suite = unittest.defaultTestLoader.discover('tests', pattern='test_quantization.py')\n"
+            "res = unittest.TextTestRunner(verbosity=0).run(suite)\n"
+            "assert res.wasSuccessful(), (res.errors, res.failures)\n"
+            "assert res.testsRun >= 5, res.testsRun\n"
+        )
+        env = dict(os.environ, SENSENOVA_IN_NO_TORCH_SUBPROC="1")
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
 
 if __name__ == "__main__":

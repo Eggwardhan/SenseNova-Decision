@@ -53,6 +53,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "DirectFP8Linear": ".quantization",
     "FusionSummary": ".quantization",
     "NVFP4BackendSpec": ".quantization",
+    "QuantizationCapabilityError": ".quantization",
     "QuantizationPolicy": ".quantization",
     "QuantizationReport": ".quantization",
     "apply_fused_swiglu": ".quantization",

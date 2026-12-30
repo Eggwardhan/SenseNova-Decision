@@ -10,8 +10,11 @@ This report presents end-to-end accuracy, probability calibration, visual locali
 
 ## 1. Hardware, Software & Evaluation Methodology
 
-- **GPU**: NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM, single-GPU isolated run)
-- **Software stack**: PyTorch `2.10.0+cu128`, CUDA `12.8`, Triton `3.6.0`, Python `3.12`, zero `torchao` dependency
+- **GPU & Driver**: NVIDIA GeForce RTX 5090 (`sm_120`, 32 GiB VRAM, NVIDIA Driver `595.58.03`, single-GPU isolated run)
+- **Exact dependency versions**:
+  - Python `3.12.3`, PyTorch `2.10.0+cu128`, CUDA `12.8`, cuDNN `91002` (`9.10.2`), Triton `3.6.0`
+  - `transformers` `5.13.1`, `accelerate` `not installed`, `safetensors` `0.8.0`, `Pillow` `13.0.0`
+  - `flash-linear-attention` (`fla`) `0.6.2`, `causal-conv1d` `1.6.2.post1`, zero `torchao` dependency
 - **Checkpoint**: `SenseNova-Decision-4B` (`model.safetensors`, `profile="raw"`, unmodified weights and `config.json`)
 - **Strict independent baseline**: `bf16_eager` (`fast_kernels=False, cuda_graph="off", quantization="none"`) is kept strictly independent and never overwritten. All optimized modes (`bf16_fast`, `fp8`, `nvfp4_fp8down`, `nvfp4`) are evaluated against both `bf16_eager` and `bf16_fast`.
 - **Quantization scope**:
@@ -54,6 +57,26 @@ This report presents end-to-end accuracy, probability calibration, visual locali
 | `nvfp4_fp8down` | 0.7662 | 84.0% | 0.00412 | 0.02936 | **PASS** (5/5 heads + `final_norm` FP32, `0.0` prob diff) |
 | `nvfp4` | 0.7695 | 82.0% | 0.00610 | 0.03672 | **PASS** (5/5 heads + `final_norm` FP32, `0.0` prob diff) |
 
+### 2.4 Same-Quantization-Mode Eager (`cuda_graph="off"`) vs CUDA Graph (`cuda_graph="lazy"`) Equivalence & Latency
+
+To isolate CUDA Graph bucket padding and replay behavior from quantization itself, each mode was evaluated twice on the exact same inputs (231 decision tasks + 50 bounding-box images + 5 latency probes) with `fast_kernels=True` under `cuda_graph="off"` (eager) vs `cuda_graph="lazy"` (CUDA Graph active, `324` graph hits / `7` `seq_len_gt_max_bucket` fallbacks):
+
+| Mode (`fast_kernels=True`) | 231-Task Acc (Eager -> Graph) | Top-1 Agreement (Flips) | Prob MAE | Prob P95 | Prob Max | KL Mean | Box-50 mIoU (Eager -> Graph) | Box-50 IoU@0.5 (Eager -> Graph) | Box L1 (Graph vs Eager) | Box Conf MAE (Graph vs Eager) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `bf16_fast` (`none`) | 85.28% -> 84.85% | 99.57% (1) | 0.00070 | 0.00426 | 0.01619 | 0.00003 | 0.7803 -> 0.7795 | 86.0% -> 86.0% | 0.00024 | 0.00159 |
+| `fp8` | 84.85% -> 85.28% | 98.70% (3) | 0.00507 | 0.02904 | 0.37562 | 0.00299 | 0.7810 -> 0.7791 | 84.0% -> 84.0% | 0.00091 | 0.00443 |
+| `nvfp4_fp8down` | 84.42% -> 86.15% | 97.84% (5) | 0.01374 | 0.08114 | 0.49117 | 0.01528 | 0.7629 -> 0.7662 | 80.0% -> 84.0% | 0.00407 | 0.01679 |
+| `nvfp4` | 86.15% -> 84.85% | 96.54% (8) | 0.01670 | 0.10122 | 0.74970 | 0.02212 | 0.7326 -> 0.7695 | 80.0% -> 82.0% | 0.00545 | 0.02068 |
+
+| Mode (`fast_kernels=True`) | `short_300` P50 Eager -> Graph (Speedup) | `med_1500` P50 Eager -> Graph (Speedup) | `long_4000` P50 Eager -> Graph (Speedup) | `img_1` P50 Eager -> Graph (Speedup) | `img_4` P50 Eager -> Graph (Speedup) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `bf16_fast` (`none`) | 45.91 -> 25.27 ms (**1.82×**) | 82.24 -> 93.45 ms (0.88×) | 218.40 -> 220.82 ms (0.99×) | 64.17 -> 44.82 ms (**1.43×**) | 123.07 -> 135.46 ms (0.91×) |
+| `fp8` | 59.67 -> 15.79 ms (**3.78×**) | 63.04 -> 57.95 ms (1.09×) | 138.84 -> 139.21 ms (1.00×) | 78.33 -> 35.58 ms (**2.20×**) | 116.29 -> 101.72 ms (1.14×) |
+| `nvfp4_fp8down` | 63.31 -> 10.94 ms (**5.79×**) | 66.55 -> 40.28 ms (**1.65×**) | 100.38 -> 100.52 ms (1.00×) | 82.37 -> 29.98 ms (**2.75×**) | 120.41 -> 87.17 ms (**1.38×**) |
+| `nvfp4` | 61.72 -> 10.11 ms (**6.11×**) | 64.63 -> 35.75 ms (**1.81×**) | 92.19 -> 91.74 ms (1.00×) | 80.08 -> 29.31 ms (**2.73×**) | 118.90 -> 82.38 ms (**1.44×**) |
+
+> **Key takeaway**: Bucket-padded CUDA Graph execution eliminates Python/Triton launch overhead on short-to-medium workloads (**3.78×–6.11×** faster on `short_300` and **2.20×–2.75×** faster on `img_1` for quantized modes) while matching eager latency at `long_4000` (`1.00×`). Small numeric differences between eager and bucketed CUDA Graph reflect sequence-length bucket padding changing cuBLASLt GEMM tiling/accumulation order (`Prob MAE 0.00070` in BF16, `0.00507` in FP8, `0.01374` in `nvfp4_fp8down`), with both eager and graph maintaining comparable task accuracy and localization mIoU. On live CUDA hardware, calling `apply_quantization` or `fuse_decision_model_projections` after prefill/graph initialization is also verified fail-closed with `0.0` output drift and preserved CUDA Graph hits on the existing `Predictor`.
+
 ## 3. Inference Latency, Memory Footprint & CUDA Graph Statistics
 
 ### 3.1 Full Evaluation Run (P50 Latency, Steady-State / Peak VRAM & CUDA Graph Hits)
@@ -76,11 +99,11 @@ Measured on the same RTX 5090 (`sm_120`) using the repository's self-contained 9
 
 | Mode | Active Quant | Top-1 vs `bf16_eager` | Prob MAE | Prob P95 | KL Mean | BBox L1 | `short_300` P50 / P95 (ms) | `med_1500` P50 / P95 (ms) | `long_4000` P50 / P95 (ms) | `img_1` P50 / P95 (ms) | Graph Hits | Cast Stress |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `bf16_eager` | `none` | 100.00% | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 47.30 / 47.45 | 79.28 / 79.36 | 176.74 / 177.45 | 61.94 / 62.20 | 0 | N/A |
-| `bf16_fast` | `none` | 100.00% | 0.00006 | 0.00020 | 0.00000 | 0.00028 | 24.81 / 25.02 | 77.74 / 78.17 | 200.26 / 200.96 | 38.14 / 38.20 | 52 | N/A |
-| `fp8` | `fp8` | 100.00% | 0.00123 | 0.00813 | 0.00058 | 0.00088 | 15.47 / 15.52 | 44.68 / 44.88 | 134.74 / 135.24 | 28.00 / 28.03 | 52 | **PASS** |
-| `nvfp4_fp8down` | `nvfp4_fp8down` | 100.00% | 0.00335 | 0.02305 | 0.00505 | 0.00458 | 10.77 / 10.78 | 31.29 / 32.63 | 101.27 / 101.45 | 23.76 / 24.18 | 52 | **PASS** |
-| `nvfp4` | `nvfp4` | 100.00% | 0.00386 | 0.02719 | 0.01153 | 0.01133 | 9.95 / 9.97 | 26.25 / 26.38 | 94.45 / 94.65 | 23.53 / 23.56 | 52 | **PASS** |
+| `bf16_eager` | `none` | 100.00% | 0.00000 | 0.00000 | 0.00000 | 0.00000 | 48.50 / 48.77 | 78.61 / 78.97 | 175.46 / 176.67 | 64.02 / 66.19 | 0 | N/A |
+| `bf16_fast` | `none` | 100.00% | 0.00006 | 0.00020 | 0.00000 | 0.00028 | 24.61 / 24.76 | 76.91 / 77.28 | 199.87 / 200.08 | 40.03 / 40.54 | 52 | N/A |
+| `fp8` | `fp8` | 100.00% | 0.00123 | 0.00813 | 0.00058 | 0.00088 | 15.30 / 15.33 | 44.37 / 44.59 | 134.15 / 134.70 | 27.02 / 27.05 | 52 | **PASS** |
+| `nvfp4_fp8down` | `nvfp4_fp8down` | 100.00% | 0.00335 | 0.02305 | 0.00505 | 0.00458 | 10.66 / 10.67 | 30.68 / 30.79 | 100.27 / 100.74 | 23.64 / 23.75 | 52 | **PASS** |
+| `nvfp4` | `nvfp4` | 100.00% | 0.00386 | 0.02719 | 0.01153 | 0.01133 | 9.88 / 9.90 | 26.00 / 26.09 | 93.79 / 94.66 | 23.75 / 23.77 | 52 | **PASS** |
 
 ## 4. Reproducing These Results
 
