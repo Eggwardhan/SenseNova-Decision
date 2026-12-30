@@ -533,6 +533,9 @@ class SafetensorsWorker(Backend):
         raw_graph_arg = getattr(args, "cuda_graph", "auto")
         self.configured_cuda_graph = resolve_cuda_graph_mode(raw_graph_arg, env={})
         self.cuda_graph = resolve_cuda_graph_mode(raw_graph_arg)
+        self._explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False)) or bool(
+            os.environ.get("SENSENOVA_CUDA_GRAPH", "").strip()
+        )
         raw_quant_arg = getattr(args, "quantization", DEFAULT_QUANTIZATION_MODE)
         self.configured_quantization = resolve_quantization_mode(raw_quant_arg, env={})
         self.quantization = resolve_quantization_mode(raw_quant_arg)
@@ -592,13 +595,18 @@ class SafetensorsWorker(Backend):
         dev_arg = getattr(target_device, "type", str(target_device))
         if getattr(target_device, "index", None) is not None:
             dev_arg = f"{dev_arg}:{target_device.index}"
+        cuda_graph_arg = (
+            None
+            if (self.quantization != DEFAULT_QUANTIZATION_MODE and not self._explicit_cuda_graph)
+            else self.cuda_graph
+        )
         loaded = load_model_fn(
             args.safetensors,
             dev_arg,
             args.processor_path,
             profile=self.profile,
             fast_kernels=self.fast_kernels,
-            cuda_graph=self.cuda_graph,
+            cuda_graph=cuda_graph_arg,
             configured_cuda_graph=self.configured_cuda_graph,
             quantization=self.quantization,
             configured_quantization=self.configured_quantization,
@@ -613,6 +621,12 @@ class SafetensorsWorker(Backend):
             snap = status_fn()
             with self._health_lock:
                 self._runtime_snapshot = dict(snap)
+            if cuda_graph_arg is None:
+                cg_snap = snap.get("cuda_graph")
+                if isinstance(cg_snap, dict) and cg_snap.get("mode"):
+                    self.cuda_graph = str(cg_snap["mode"])
+                    if cg_snap.get("configured_mode"):
+                        self.configured_cuda_graph = str(cg_snap["configured_mode"])
         return loaded
 
     def available(self):
@@ -1153,7 +1167,10 @@ def parse_args(argv=None):
         action=_TrackExplicitAction,
         default="auto",
         choices=["auto", "lazy", "off"],
-        help="Safetensors CUDA Graph mode (default: auto, pre-warmed before binding the HTTP port)",
+        help=(
+            "Safetensors CUDA Graph mode (default: auto for BF16, pre-warmed before binding the "
+            "HTTP port; defaults to off when quantization is active unless explicitly set)"
+        ),
     )
     parser.add_argument(
         "--no-fast-kernels",

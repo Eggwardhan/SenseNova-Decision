@@ -20,7 +20,7 @@ import types
 from typing import Any
 import weakref
 
-from ..constants import MAX_FUSED_SWIGLU_TOKENS
+from ..constants import MAX_FUSED_SWIGLU_TOKENS, tag_module_tree_owner
 
 try:
     import torch
@@ -70,7 +70,7 @@ def _cuda_device_context(device: Any):
     if torch is None or device is None:
         return nullcontext()
     dev = torch.device(device)
-    if dev.type != "cuda":
+    if dev.type != "cuda" or not torch.cuda.is_available():
         return nullcontext()
     return torch.cuda.device(dev)
 
@@ -392,23 +392,72 @@ def _has_fast_prefill_installed(root_model: Any) -> bool:
     return False
 
 
-def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
-    candidates = [root_model]
-    inner = getattr(root_model, "model", None)
-    if inner is not None and inner is not root_model:
-        candidates.append(inner)
-    for obj in candidates:
-        runner = getattr(obj, "_graph_runner", None)
-        if runner is None:
-            continue
-        if getattr(runner, "_slots", None):
-            return True
-        stats = getattr(runner, "stats", None)
-        if stats is not None and (
-            getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
-        ):
-            return True
+def _is_graph_runner_active_or_captured(runner: Any) -> bool:
+    if runner is None:
+        return False
+    if getattr(runner, "_slots", None):
+        return True
+    stats = getattr(runner, "stats", None)
+    if stats is not None and (
+        getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
+    ):
+        return True
     return False
+
+
+def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], list[Any]]:
+    """Collect related root models, attached graph runners, and active Predictors for a module tree."""
+    related_roots: dict[int, Any] = {id(root_model): root_model}
+    related_runners: dict[int, Any] = {}
+    active_predictors: dict[int, Any] = {}
+
+    def _add_root(obj: Any) -> None:
+        if obj is not None and id(obj) not in related_roots:
+            related_roots[id(obj)] = obj
+
+    def _add_runner(runner: Any) -> None:
+        if runner is not None and id(runner) not in related_runners:
+            related_runners[id(runner)] = runner
+
+    def _deref(obj: Any, attr: str) -> Any:
+        ref = getattr(obj, attr, None)
+        if ref is None:
+            return None
+        return ref() if callable(ref) else ref
+
+    modules = list(root_model.modules()) if hasattr(root_model, "modules") else [root_model]
+    for mod in modules:
+        pred = _deref(mod, "_sensenova_predictor_ref")
+        if pred is not None and not getattr(pred, "_closed", False):
+            active_predictors[id(pred)] = pred
+            _add_root(getattr(pred, "model", None))
+            _add_runner(getattr(pred, "graph_runner", None))
+        prefill_owner = _deref(mod, "_sensenova_prefill_owner_ref")
+        if prefill_owner is not None:
+            _add_root(prefill_owner)
+        quant_owner = _deref(mod, "_sensenova_quant_owner_ref")
+        if quant_owner is not None:
+            _add_root(quant_owner)
+        runner = _deref(mod, "_sensenova_graph_runner_ref")
+        if runner is not None:
+            _add_runner(runner)
+
+    for obj in list(related_roots.values()):
+        _add_runner(getattr(obj, "_graph_runner", None))
+        inner = getattr(obj, "model", None)
+        if inner is not None and inner is not obj:
+            _add_runner(getattr(inner, "_graph_runner", None))
+
+    return (
+        list(related_roots.values()),
+        list(related_runners.values()),
+        list(active_predictors.values()),
+    )
+
+
+def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
+    _, runners, _ = _collect_runtime_ownership(root_model)
+    return any(_is_graph_runner_active_or_captured(runner) for runner in runners)
 
 
 def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
@@ -436,22 +485,28 @@ def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
 
 
 def assert_model_ready_for_quantization(root_model: Any) -> None:
-    """Fail closed before any in-place mutation if prefill, CUDA Graphs, or quantization is active."""
-    if _has_fast_prefill_installed(root_model):
+    """Fail closed before any in-place mutation if prefill, CUDA Graphs, quantization, or Predictor owns the tree."""
+    related_roots, related_runners, active_predictors = _collect_runtime_ownership(root_model)
+    if any(_has_fast_prefill_installed(obj) for obj in related_roots):
         raise RuntimeError(
             "Quantization must be applied at model initialization before installing fast prefill "
             "optimizations (install_fast_prefill). Uninstall fast prefill or pass quantization=... "
             "to load_model()/Predictor() instead."
         )
-    if _has_active_or_captured_graph_runner(root_model):
+    if any(_is_graph_runner_active_or_captured(runner) for runner in related_runners):
         raise RuntimeError(
             "Quantization must be applied at model initialization before attaching or capturing "
             "CUDA Graphs. Pass quantization=... to load_model()/Predictor() instead."
         )
-    if _has_existing_quantization_or_fusion(root_model):
+    if any(_has_existing_quantization_or_fusion(obj) for obj in related_roots):
         raise RuntimeError(
             "Model has already been quantized or projection-fused; duplicate in-place quantization "
             "is not supported."
+        )
+    if active_predictors:
+        raise RuntimeError(
+            "Quantization cannot be applied to a model or submodule owned by an active Predictor. "
+            "Pass quantization=... to load_model()/Predictor() at initialization instead."
         )
 
 
@@ -561,5 +616,6 @@ def fuse_decision_model_projections(
 
     if summary.total_launches_saved > 0:
         setattr(root_model, "_quantization_active", True)
+        tag_module_tree_owner(root_model, "_sensenova_quant_owner_ref", root_model)
 
     return summary

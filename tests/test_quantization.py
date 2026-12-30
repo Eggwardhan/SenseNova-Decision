@@ -1531,6 +1531,422 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
 
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_inner_submodule_bypass_blocked_for_predictor_prefill_and_captured_graph(self):
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.fused_ops import (
+            install_fast_prefill,
+            uninstall_fast_prefill,
+        )
+        from sensenova_decision.inference import Predictor
+        from sensenova_decision.processing import EncodedQuestion
+
+        class _StubProcessor:
+            def encode(self, payload):
+                input_ids = torch.tensor([[1, 2, 3, 4, 5, 6]], dtype=torch.long)
+                attention_mask = torch.ones_like(input_ids)
+                for qid in payload["questions"]:
+                    yield (
+                        qid,
+                        EncodedQuestion(
+                            kind="choice",
+                            keys=("a", "b"),
+                            inputs={"input_ids": input_ids, "attention_mask": attention_mask},
+                            positions=None,
+                            duration=None,
+                        ),
+                    )
+
+        payload = {
+            "state": "inner bypass test",
+            "questions": {
+                "q1": {
+                    "type": "choice",
+                    "instructions": "Pick one",
+                    "criteria": {"a": "Option A", "b": "Option B"},
+                }
+            },
+        }
+        fake_fp8_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": [8, 9],
+            "triton_available": True,
+            "has_float4_e2m1fn_x2": False,
+            "has_float8_e4m3fn": True,
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {"fp8": "ok:mock"},
+        }
+
+        # Case 1: Active Predictor + simulated captured CUDA Graph; attack inner submodules
+        model_graph = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_graph.eval()
+        pred_graph = Predictor(
+            model_graph,
+            _StubProcessor(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        )
+        try:
+            runner = BucketedCUDAGraphRunner(
+                model_graph.model,
+                mode="lazy",
+                buckets=(16, 32),
+                allow_cpu_simulation=True,
+            )
+            pred_graph.graph_runner = runner
+            model_graph._graph_runner = runner
+            baseline_out = pred_graph.predict(payload)
+            self.assertGreater(len(runner._slots), 0)
+            hits_before = runner.stats.graph_hits
+            slot_ids_before = {k: id(v) for k, v in runner._slots.items()}
+            mod_ids_before = {name: id(mod) for name, mod in model_graph.named_modules()}
+
+            inner_targets = [
+                model_graph.model,
+                model_graph.model.language_model,
+                model_graph.model.language_model.layers[0],
+                model_graph.model.language_model.layers[0].self_attn,
+                model_graph.model.language_model.layers[0].mlp,
+            ]
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_fp8_caps,
+            ):
+                for target in inner_targets:
+                    with self.subTest(target=type(target).__name__):
+                        with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                            fuse_decision_model_projections(target)
+                        with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                            apply_quantization(target, mode="fp8", device="cpu")
+
+            self.assertEqual(
+                {name: id(mod) for name, mod in model_graph.named_modules()},
+                mod_ids_before,
+            )
+            self.assertEqual({k: id(v) for k, v in runner._slots.items()}, slot_ids_before)
+            self.assertFalse(any(is_quantized_linear(m) for m in model_graph.modules()))
+            after_out = pred_graph.predict(payload)
+            self.assertEqual(after_out, baseline_out)
+            self.assertGreater(runner.stats.graph_hits, hits_before)
+        finally:
+            pred_graph.close()
+
+        # Case 2: Active Predictor with prefill/graph off still owns inner submodules until closed
+        model_owned = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_owned.eval()
+        pred_owned = Predictor(
+            model_owned,
+            _StubProcessor(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        )
+        try:
+            baseline_owned = pred_owned.predict(payload)
+            mod_ids_before = {name: id(mod) for name, mod in model_owned.named_modules()}
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_fp8_caps,
+            ):
+                for target in (
+                    model_owned,
+                    model_owned.model,
+                    model_owned.model.language_model.layers[0],
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                        fuse_decision_model_projections(target)
+                    with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                        apply_quantization(target, mode="fp8", device="cpu")
+            self.assertEqual(
+                {name: id(mod) for name, mod in model_owned.named_modules()},
+                mod_ids_before,
+            )
+            self.assertEqual(pred_owned.predict(payload), baseline_owned)
+        finally:
+            pred_owned.close()
+
+        # Case 3: Standalone fast prefill blocks sibling submodule; clean uninstall re-enables quantization
+        model_prefill = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_prefill.eval()
+        install_fast_prefill(model_prefill, allow_cpu_for_testing=True)
+        sibling_attn = model_prefill.model.language_model.layers[0].self_attn
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=fake_fp8_caps,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "fast prefill"):
+                fuse_decision_model_projections(sibling_attn)
+            with self.assertRaisesRegex(RuntimeError, "fast prefill"):
+                apply_quantization(sibling_attn, mode="fp8", device="cpu")
+            uninstall_fast_prefill(model_prefill)
+            rep = apply_quantization(model_prefill, mode="fp8", device="cpu")
+            self.assertTrue(rep.enabled)
+            # Duplicate quantization via inner layer submodule is also rejected
+            with self.assertRaisesRegex(RuntimeError, "already been quantized"):
+                apply_quantization(model_prefill.model.language_model.layers[0], mode="fp8", device="cpu")
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_low_level_apply_quantization_no_cuda_fallback_never_enters_cuda_device_context(self):
+        model = _build_aligned_decision_model()
+        model.eval()
+        cuda_ctx_calls: list[Any] = []
+
+        def _forbidden_cuda_device(dev):
+            cuda_ctx_calls.append(dev)
+            raise AssertionError(f"torch.cuda.device({dev!r}) must not be called when CUDA is unavailable")
+
+        with (
+            patch("torch.cuda.is_available", return_value=False),
+            patch("torch.cuda.device", side_effect=_forbidden_cuda_device),
+        ):
+            rep = apply_quantization(model, mode="auto", device="cuda:0")
+            self.assertFalse(rep.enabled)
+            self.assertEqual(rep.requested_mode, "auto")
+            self.assertEqual(rep.active_mode, "none")
+            self.assertEqual(rep.reason, "fallback_bf16:cuda_unavailable")
+            self.assertEqual(cuda_ctx_calls, [])
+
+            with self.assertRaises(QuantizationCapabilityError):
+                apply_quantization(model, mode="fp8", device="cuda:0")
+            self.assertEqual(cuda_ctx_calls, [])
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_quantization_default_eager_policy_and_explicit_cuda_graph_override(self):
+        import os
+        from types import SimpleNamespace
+        import serve_sensenova_decision as server_mod
+        from sensenova_decision.inference import Predictor
+        from sensenova_decision.processing import EncodedQuestion
+
+        class _DummyProc:
+            def encode(self, payload):
+                input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                attention_mask = torch.ones_like(input_ids)
+                for qid, q in payload["questions"].items():
+                    criteria = q.get("criteria") or {"a": "A", "b": "B"}
+                    keys = tuple(criteria.keys()) if isinstance(criteria, dict) else ("a", "b")
+                    yield (
+                        qid,
+                        EncodedQuestion(
+                            kind="choice",
+                            keys=keys,
+                            inputs={"input_ids": input_ids, "attention_mask": attention_mask},
+                            positions=None,
+                            duration=None,
+                        ),
+                    )
+
+        fake_fp8_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": [8, 9],
+            "triton_available": True,
+            "has_float4_e2m1fn_x2": False,
+            "has_float8_e4m3fn": True,
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {"fp8": "ok:mock"},
+        }
+        fake_no_quant_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": None,
+            "triton_available": False,
+            "has_float4_e2m1fn_x2": False,
+            "has_float8_e4m3fn": False,
+            "nvfp4_supported": False,
+            "fp8_supported": False,
+            "details": {"reason": "device_cpu"},
+        }
+
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("SENSENOVA_CUDA_GRAPH", "SENSENOVA_QUANTIZATION")}
+
+        with patch.dict(os.environ, clean_env, clear=True):
+            # (a) quantization="none" keeps default cuda_graph="lazy"
+            m_bf16 = _build_aligned_decision_model()
+            p_bf16 = Predictor(m_bf16, _DummyProc(), fast_kernels=False)
+            try:
+                self.assertEqual(p_bf16.cuda_graph_mode, "lazy")
+                self.assertEqual(p_bf16.configured_cuda_graph_mode, "lazy")
+                self.assertEqual(p_bf16.runtime_status()["cuda_graph"]["mode"], "lazy")
+            finally:
+                p_bf16.close()
+
+            # (b) quantization="auto" falling back to BF16 keeps default cuda_graph="lazy"
+            m_auto_fb = _build_aligned_decision_model()
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_no_quant_caps,
+            ):
+                p_auto_fb = Predictor(m_auto_fb, _DummyProc(), fast_kernels=False, quantization="auto")
+            try:
+                self.assertFalse(p_auto_fb.quantization["enabled"])
+                self.assertEqual(p_auto_fb.quantization["active_mode"], "none")
+                self.assertEqual(p_auto_fb.cuda_graph_mode, "lazy")
+                self.assertEqual(p_auto_fb.configured_cuda_graph_mode, "lazy")
+                self.assertEqual(p_auto_fb.runtime_status()["cuda_graph"]["mode"], "lazy")
+            finally:
+                p_auto_fb.close()
+
+            # (c) active quantization with omitted cuda_graph defaults to eager ("off")
+            m_q_default = _build_aligned_decision_model()
+            with patch(
+                "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                return_value=fake_fp8_caps,
+            ):
+                p_q_default = Predictor(m_q_default, _DummyProc(), fast_kernels=False, quantization="fp8")
+            try:
+                self.assertTrue(p_q_default.quantization["enabled"])
+                self.assertEqual(p_q_default.quantization["active_mode"], "fp8")
+                self.assertEqual(p_q_default.cuda_graph_mode, "off")
+                self.assertEqual(p_q_default.configured_cuda_graph_mode, "off")
+                self.assertEqual(p_q_default.runtime_status()["cuda_graph"]["mode"], "off")
+                self.assertFalse(p_q_default.runtime_status()["cuda_graph"]["enabled"])
+            finally:
+                p_q_default.close()
+
+            # (d1) active quantization with explicit cuda_graph="lazy" / "auto" enables CUDA Graph
+            for explicit_mode in ("lazy", "auto"):
+                m_q_exp = _build_aligned_decision_model()
+                with patch(
+                    "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                    return_value=fake_fp8_caps,
+                ):
+                    p_q_exp = Predictor(
+                        m_q_exp,
+                        _DummyProc(),
+                        fast_kernels=False,
+                        quantization="fp8",
+                        cuda_graph=explicit_mode,
+                        defer_warmup=True,
+                    )
+                try:
+                    self.assertTrue(p_q_exp.quantization["enabled"])
+                    self.assertEqual(p_q_exp.cuda_graph_mode, explicit_mode)
+                    self.assertEqual(p_q_exp.configured_cuda_graph_mode, explicit_mode)
+                    self.assertEqual(p_q_exp.runtime_status()["cuda_graph"]["mode"], explicit_mode)
+                finally:
+                    p_q_exp.close()
+
+            # (d2) active quantization with explicit SENSENOVA_CUDA_GRAPH env var enables CUDA Graph
+            m_q_env = _build_aligned_decision_model()
+            with (
+                patch.dict(os.environ, {"SENSENOVA_CUDA_GRAPH": "lazy"}),
+                patch(
+                    "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                    return_value=fake_fp8_caps,
+                ),
+            ):
+                p_q_env = Predictor(m_q_env, _DummyProc(), fast_kernels=False, quantization="fp8")
+            try:
+                self.assertTrue(p_q_env.quantization["enabled"])
+                self.assertEqual(p_q_env.cuda_graph_mode, "lazy")
+                self.assertEqual(p_q_env.runtime_status()["cuda_graph"]["mode"], "lazy")
+            finally:
+                p_q_env.close()
+
+            # HTTP SafetensorsWorker integration for all 4 cases (default auto vs quantized eager vs explicit CLI/env)
+            def _run_worker_case(argv, caps, extra_env=None):
+                warmup_calls: list[Any] = []
+                env_map = dict(clean_env)
+                if extra_env:
+                    env_map.update(extra_env)
+
+                def _fake_load(
+                    _model_path,
+                    _device,
+                    _processor_path,
+                    *,
+                    profile="raw",
+                    fast_kernels=True,
+                    cuda_graph=None,
+                    configured_cuda_graph=None,
+                    quantization="none",
+                    configured_quantization=None,
+                    defer_warmup=False,
+                    **_kw,
+                ):
+                    pred = Predictor(
+                        _build_aligned_decision_model(layer_types=("full_attention", "full_attention")),
+                        _DummyProc(),
+                        profile=profile,
+                        fast_kernels=False,
+                        cuda_graph=cuda_graph,
+                        configured_cuda_graph=configured_cuda_graph,
+                        quantization=quantization,
+                        configured_quantization=configured_quantization,
+                        defer_warmup=defer_warmup,
+                    )
+                    orig_warm = pred.warmup_cuda_graphs
+
+                    def _spy_warm(*a, **kw):
+                        warmup_calls.append(a)
+                        return orig_warm(*a, **kw)
+
+                    pred.warmup_cuda_graphs = _spy_warm  # type: ignore[method-assign]
+                    pred.predict_with_meta = lambda *_a, **_kw: (  # type: ignore[method-assign]
+                        {"model": "SenseNova-Decision", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}},
+                        pred.calibrator.describe_profile(profile),
+                    )
+                    return pred
+
+                args = server_mod.parse_args(["--safetensors", "/tmp/fake.safetensors", "--device", "cpu", *argv])
+                with (
+                    patch.dict(os.environ, env_map, clear=True),
+                    patch("sensenova_decision.load_model", side_effect=_fake_load),
+                    patch(
+                        "sensenova_decision.fast_runtime.executor.resolve_target_device",
+                        return_value=SimpleNamespace(type="cpu", index=None),
+                    ),
+                    patch(
+                        "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+                        return_value=caps,
+                    ),
+                ):
+                    worker = server_mod.SafetensorsWorker(args)
+                    try:
+                        worker.warmup()
+                        return worker.health_payload(), len(warmup_calls)
+                    finally:
+                        worker.close()
+
+            h_bf16, w_bf16 = _run_worker_case([], fake_no_quant_caps)
+            self.assertEqual(h_bf16["cuda_graph"]["mode"], "auto")
+            self.assertEqual(h_bf16["cuda_graph"]["configured_mode"], "auto")
+            self.assertEqual(w_bf16, 1)
+
+            h_auto_fb, w_auto_fb = _run_worker_case(["--quantization", "auto"], fake_no_quant_caps)
+            self.assertFalse(h_auto_fb["quantization"]["enabled"])
+            self.assertEqual(h_auto_fb["cuda_graph"]["mode"], "auto")
+            self.assertEqual(h_auto_fb["cuda_graph"]["configured_mode"], "auto")
+            self.assertEqual(w_auto_fb, 1)
+
+            h_q_default, w_q_default = _run_worker_case(["--quantization", "fp8"], fake_fp8_caps)
+            self.assertTrue(h_q_default["quantization"]["enabled"])
+            self.assertEqual(h_q_default["cuda_graph"]["mode"], "off")
+            self.assertEqual(h_q_default["cuda_graph"]["configured_mode"], "off")
+            self.assertEqual(w_q_default, 0)
+
+            h_q_cli, w_q_cli = _run_worker_case(
+                ["--quantization", "fp8", "--cuda-graph", "auto"], fake_fp8_caps
+            )
+            self.assertTrue(h_q_cli["quantization"]["enabled"])
+            self.assertEqual(h_q_cli["cuda_graph"]["mode"], "auto")
+            self.assertEqual(h_q_cli["cuda_graph"]["configured_mode"], "auto")
+            self.assertEqual(w_q_cli, 1)
+
+            h_q_env, w_q_env = _run_worker_case(
+                ["--quantization", "fp8"],
+                fake_fp8_caps,
+                extra_env={"SENSENOVA_CUDA_GRAPH": "lazy"},
+            )
+            self.assertTrue(h_q_env["quantization"]["enabled"])
+            self.assertEqual(h_q_env["cuda_graph"]["mode"], "lazy")
+            self.assertEqual(w_q_env, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

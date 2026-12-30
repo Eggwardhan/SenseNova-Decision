@@ -61,7 +61,7 @@
 
 为将 CUDA Graph 分桶填充与重放的影响从量化本身剥离，本节在**完全相同的输入**（231 题决策评测集 + 50 张边界框图像 + 5 项延迟基准）与**相同的量化模式**下，对比 `fast_kernels=True` 时 `cuda_graph="off"`（Eager）与 `cuda_graph="lazy"`（CUDA Graph 生效，`324` 次 Graph 命中 / `7` 次超长回退）：
 
-| 方案（`fast_kernels=True`） | 231 题 Acc（Eager -> Graph） | Top-1 一致率（翻转） | Prob MAE | Prob P95 | Prob Max | KL 均值 | Box-50 mIoU（Eager -> Graph） | Box-50 IoU@0.5（Eager -> Graph） | 框坐标 L1（Graph vs Eager） | 置信度 MAE（Graph vs Eager） |
+| 方案（`fast_kernels=True`） | 231 题 Acc（Eager -> Graph） | Top-1 一致率（翻转） | Prob MAE | Prob P95 | Prob Max | KL 均值 | 50 题 BBox mIoU（Eager -> Graph） | 50 题 BBox IoU@0.5（Eager -> Graph） | 框坐标 L1（Graph vs Eager） | 置信度 MAE（Graph vs Eager） |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `bf16_fast`（`none`） | 85.28% -> 84.85% | 99.57% (1) | 0.00070 | 0.00426 | 0.01619 | 0.00003 | 0.7803 -> 0.7795 | 86.0% -> 86.0% | 0.00024 | 0.00159 |
 | `fp8` | 84.85% -> 85.28% | 98.70% (3) | 0.00507 | 0.02904 | 0.37562 | 0.00299 | 0.7810 -> 0.7791 | 84.0% -> 84.0% | 0.00091 | 0.00443 |
@@ -75,7 +75,24 @@
 | `nvfp4_fp8down` | 63.31 -> 10.94 ms（**5.79×**） | 66.55 -> 40.28 ms（**1.65×**） | 100.38 -> 100.52 ms（1.00×） | 82.37 -> 29.98 ms（**2.75×**） | 120.41 -> 87.17 ms（**1.38×**） |
 | `nvfp4` | 61.72 -> 10.11 ms（**6.11×**） | 64.63 -> 35.75 ms（**1.81×**） | 92.19 -> 91.74 ms（1.00×） | 80.08 -> 29.31 ms（**2.73×**） | 118.90 -> 82.38 ms（**1.44×**） |
 
-> **关键结论**：在中短序列下，分桶 CUDA Graph 彻底消除了量化线性层的 Python/Triton 启动开销，相对同模式 Eager 带来 **3.78×–6.11×**（`short_300`）与 **2.20×–2.75×**（`img_1`）延迟加速；在计算受限的 `long_4000` 场景下与 Eager 持平（`1.00×`）。同模式 Eager 与 CUDA Graph 之间的微小数值差异源于序列分桶填充改变了 cuBLASLt GEMM 分块与累加顺序（BF16 `Prob MAE 0.00070`、FP8 `0.00507`、`nvfp4_fp8down` `0.01374`），两者在任务准确率与视觉定位 mIoU 上保持一致。此外，实机 CUDA 验证确认在已启用 prefill 优化或 CUDA Graph 后调用 `apply_quantization` / `fuse_decision_model_projections` 会立即 fail-closed 拒绝，且原 `Predictor` 保持零输出漂移（`0.0`）与正常 Graph 命中。
+> **关键结论**：在中短序列下，分桶 CUDA Graph 彻底消除了量化线性层的 Python/Triton 启动开销，相对同模式 Eager 带来 **3.78×–6.11×**（`short_300`）与 **2.20×–2.75×**（`img_1`）延迟加速；在计算受限的 `long_4000` 场景下与 Eager 持平（`1.00×`）。实机 CUDA 验证同时确认：在已启用 prefill 优化或 CUDA Graph 后（无论传入根模型还是内部子模块），调用 `apply_quantization` / `fuse_decision_model_projections` 均会立即 fail-closed 拒绝，且原 `Predictor` 保持零输出漂移（`0.0`）与正常 Graph 命中。
+
+### 2.5 根因拆解：无填充 Eager vs 同桶填充 Eager vs CUDA Graph 重放与交替 A/B/A 诊断
+
+为严格验证 CUDA Graph 重放是否存在跨请求状态泄漏，或 Eager 与 Graph 的差异是否完全源自序列分桶填充，在**同一个已量化模型实例**上对全部 231 题（`231/231` 全部落入 9 个分桶 `[256..4096]`，`0` 回退）依次执行三种路径，并在实机 CUDA Graph 重放下执行交替 `A / B / A`（同桶配对、跨桶配对以及 Top-12 最大漂移/翻转样本的正序 vs 逆序重放）：
+
+| 方案 | 对比口径（同一量化模型实例） | 翻转数（231） | Prob MAE | Prob P95 | Prob Max | KL 均值 | 逐位零误差题数（`diff == 0`） | 交替 `A/B/A` 与乱序 `max_abs_diff` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `nvfp4` | `padded_eager` vs `unpadded_eager` | 8 | 0.016701 | 0.101216 | 0.749701 | 0.022122 | 0 / 231 | — |
+| `nvfp4` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000**（14 同桶 / 4 跨桶 / 12 逆序） |
+| `nvfp4_fp8down` | `padded_eager` vs `unpadded_eager` | 5 | 0.013739 | 0.081140 | 0.491171 | 0.015283 | 0 / 231 | — |
+| `nvfp4_fp8down` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000**（13 同桶 / 4 跨桶 / 12 逆序） |
+| `fp8` | `padded_eager` vs `unpadded_eager` | 3 | 0.005072 | 0.029044 | 0.375619 | 0.002989 | 0 / 231 | — |
+| `fp8` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000**（14 同桶 / 4 跨桶 / 12 逆序） |
+
+- **CUDA Graph 重放零漂移、零状态泄漏**：在全部 3 档量化模式（共 `693/693` 次推理）下，真实 CUDA Graph 重放与同桶填充 Eager **逐位完全一致**（`0` 翻转、`0.000000` MAE/P95/Max/KL）；所有同桶、跨桶及正序/逆序交替 `A / B / A` 测试的 `max_abs_diff` 均为 `0.00000000`。
+- **差异 100% 源自序列分桶填充**：无填充 Eager 与 CUDA Graph 之间的全部数值差异均来自序列长度 `M` 填充至桶长度 `B` 后改变了 cuBLASLt `_scaled_mm` 的 GEMM 分块与归约累加顺序。
+- **首发默认执行策略**：考虑到低比特激活下分桶填充带来的单题尾部扰动大于 BF16，当量化实际生效（`effective_mode != "none"`）时，`Predictor`、`load_model` 与 `serve_sensenova_decision.py` **默认走无填充 Eager（`cuda_graph="off"`）**，仅在调用方显式指定（`cuda_graph="lazy"` / `"auto"`、`--cuda-graph` 或 `SENSENOVA_CUDA_GRAPH`）时启用 CUDA Graph；BF16 模式（`quantization="none"` 或 `quantization="auto"` 回退至 BF16）完全保留原有 CUDA Graph 默认行为（Python `lazy` / HTTP `auto`）。对短序列延迟极度敏感的场景（`short_300` 可获 **3.78×–6.11×** 加速）可在充分知悉分桶填充权衡的前提下显式开启 CUDA Graph。
 
 ## 3. 推理延迟、显存占用与 CUDA Graph 实测
 

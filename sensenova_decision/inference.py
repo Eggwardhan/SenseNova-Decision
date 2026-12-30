@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -34,6 +35,7 @@ from .fast_runtime import (
     resolve_target_device,
     uninstall_fast_prefill,
 )
+from .fast_runtime.constants import clear_module_tree_owner, tag_module_tree_owner
 from .model import DecisionModel
 from .processing import DecisionProcessor
 from .structured import MODEL, format_response
@@ -129,7 +131,7 @@ class Predictor:
         *,
         profile="raw",
         fast_kernels=True,
-        cuda_graph="lazy",
+        cuda_graph=None,
         configured_cuda_graph=None,
         quantization=DEFAULT_QUANTIZATION_MODE,
         configured_quantization=None,
@@ -143,6 +145,7 @@ class Predictor:
     ):
         self.model = model
         self.processor = processor
+        self._closed = False
         resolved_profile = normalize_profile(profile, allow_none=False)
         assert resolved_profile is not None
         self.profile = resolved_profile
@@ -150,9 +153,21 @@ class Predictor:
         self.enable_profile_routes = bool(enable_profile_routes)
         self.allow_request_profile = bool(allow_request_profile)
         self.fast_kernels = bool(fast_kernels)
-        raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
-        self.configured_cuda_graph_mode = resolve_cuda_graph_mode(raw_configured_graph, env={})
-        self.cuda_graph_mode = resolve_cuda_graph_mode(cuda_graph)
+        env_cuda_graph = os.environ.get("SENSENOVA_CUDA_GRAPH", "").strip()
+        default_bf16_graph = (
+            "lazy"
+            if configured_cuda_graph is None
+            else resolve_cuda_graph_mode(configured_cuda_graph, env={})
+        )
+        explicit_cuda_graph = bool(env_cuda_graph) or (cuda_graph is not None)
+        requested_cuda_graph = resolve_cuda_graph_mode(
+            default_bf16_graph if cuda_graph is None else cuda_graph
+        )
+        explicit_configured_graph = (
+            resolve_cuda_graph_mode(cuda_graph, env={})
+            if (configured_cuda_graph is None and cuda_graph is not None)
+            else default_bf16_graph
+        )
         raw_configured_quant = (
             quantization if configured_quantization is None else configured_quantization
         )
@@ -192,12 +207,27 @@ class Predictor:
                 "reason": "disabled",
             }
 
+        quant_active = bool(self.quantization.get("enabled", False))
+        if quant_active and not explicit_cuda_graph:
+            self.cuda_graph_mode = "off"
+            self.configured_cuda_graph_mode = "off"
+        elif explicit_cuda_graph:
+            self.cuda_graph_mode = requested_cuda_graph
+            self.configured_cuda_graph_mode = (
+                "off"
+                if (quant_active and cuda_graph is None and configured_cuda_graph is None)
+                else explicit_configured_graph
+            )
+        else:
+            self.cuda_graph_mode = default_bf16_graph
+            self.configured_cuda_graph_mode = default_bf16_graph
+
         self.fp32_heads = enforce_fp32_heads(self.model, include_lm_head=True, verify=True)
         self.readout_precision = describe_readout_precision(self.model)
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
+        tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
 
-        quant_active = bool(self.quantization.get("enabled", False))
         try:
             if self.fast_kernels and self.device.type == "cuda":
                 self.fla_fast_path = probe_linear_attention_fast_path(device=self.device, log=True)
@@ -233,6 +263,7 @@ class Predictor:
                 configured_mode=self.configured_cuda_graph_mode,
             )
             self.model._graph_runner = self.graph_runner
+            tag_module_tree_owner(self.model, "_sensenova_graph_runner_ref", self.graph_runner)
 
             if self.cuda_graph_mode == "auto" and not defer_warmup:
                 self.warmup_cuda_graphs()
@@ -279,14 +310,18 @@ class Predictor:
 
     def close(self) -> None:
         with self._predict_lock:
+            self._closed = True
             if getattr(self, "_fla_lease_id", None) is not None:
                 release_fla_lease(self._fla_lease_id)
                 self._fla_lease_id = None
             if getattr(self, "graph_runner", None) is not None:
+                if getattr(self, "model", None) is not None:
+                    clear_module_tree_owner(self.model, "_sensenova_graph_runner_ref", self.graph_runner)
                 self.graph_runner.close()
                 self.graph_runner = None
             if getattr(self, "model", None) is not None:
                 self.model._graph_runner = None
+                clear_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
 
     @torch.inference_mode()
     @_memory_hint(loading=False)
@@ -382,7 +417,7 @@ def load_model(
     *,
     profile="raw",
     fast_kernels=True,
-    cuda_graph="lazy",
+    cuda_graph=None,
     configured_cuda_graph=None,
     quantization=DEFAULT_QUANTIZATION_MODE,
     configured_quantization=None,

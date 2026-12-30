@@ -15,9 +15,11 @@ from .constants import (
     DEFAULT_GRAPH_BUCKETS,
     WARMUP_GRAPH_BUCKETS,
     build_bucket_mask_and_readout,
+    clear_module_tree_owner,
     has_expandable_segments,
     resolve_cuda_graph_mode,
     select_bucket,
+    tag_module_tree_owner,
 )
 
 try:
@@ -338,6 +340,8 @@ class BucketedCUDAGraphRunner:
         self.hidden_size = 0
         self.stats = CUDAGraphStats(mode=resolved_mode, configured_mode=resolved_configured)
         self._configure_eligibility_locked(warn_expandable=True)
+        if self.qwen_model is not None:
+            tag_module_tree_owner(self.qwen_model, "_sensenova_graph_runner_ref", self)
 
     def _resolve_embed_module(self) -> Any:
         embed_mod = getattr(self.language_model, "embed_tokens", None)
@@ -418,6 +422,8 @@ class BucketedCUDAGraphRunner:
 
     def close(self) -> None:
         with self._lock:
+            if self.qwen_model is not None:
+                clear_module_tree_owner(self.qwen_model, "_sensenova_graph_runner_ref", self)
             for slot in list(self._slots.values()):
                 slot.close()
             self._slots.clear()

@@ -5,7 +5,7 @@ from __future__ import annotations
 import types
 from typing import Any
 
-from .constants import MAX_FUSED_SWIGLU_TOKENS
+from .constants import MAX_FUSED_SWIGLU_TOKENS, clear_module_tree_owner, tag_module_tree_owner
 from .precision import is_qwen35_one_plus_w_rmsnorm
 
 try:
@@ -345,6 +345,7 @@ def install_fast_prefill(
     installed = ffn_count > 0 or norm_count > 0
     if installed:
         setattr(root_model, "_fast_prefill_installed", True)
+        tag_module_tree_owner(root_model, "_sensenova_prefill_owner_ref", root_model)
     return {
         "installed": installed,
         "reason": "installed" if installed else "no_eligible_layers",
@@ -396,4 +397,5 @@ def uninstall_fast_prefill(root_model: Any) -> dict[str, int]:
                 norm_restored += 1
     if hasattr(root_model, "_fast_prefill_installed"):
         setattr(root_model, "_fast_prefill_installed", False)
+    clear_module_tree_owner(root_model, "_sensenova_prefill_owner_ref", root_model)
     return {"ffn_restored": ffn_restored, "norm_restored": norm_restored}

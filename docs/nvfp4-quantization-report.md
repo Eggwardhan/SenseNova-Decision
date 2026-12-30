@@ -61,7 +61,7 @@ This report presents end-to-end accuracy, probability calibration, visual locali
 
 To isolate CUDA Graph bucket padding and replay behavior from quantization itself, each mode was evaluated twice on the exact same inputs (231 decision tasks + 50 bounding-box images + 5 latency probes) with `fast_kernels=True` under `cuda_graph="off"` (eager) vs `cuda_graph="lazy"` (CUDA Graph active, `324` graph hits / `7` `seq_len_gt_max_bucket` fallbacks):
 
-| Mode (`fast_kernels=True`) | 231-Task Acc (Eager -> Graph) | Top-1 Agreement (Flips) | Prob MAE | Prob P95 | Prob Max | KL Mean | Box-50 mIoU (Eager -> Graph) | Box-50 IoU@0.5 (Eager -> Graph) | Box L1 (Graph vs Eager) | Box Conf MAE (Graph vs Eager) |
+| Mode (`fast_kernels=True`) | 231-Task Acc (Eager -> Graph) | Top-1 Agreement (Flips) | Prob MAE | Prob P95 | Prob Max | KL Mean | 50-Task BBox mIoU (Eager -> Graph) | 50-Task BBox IoU@0.5 (Eager -> Graph) | Box L1 (Graph vs Eager) | Box Conf MAE (Graph vs Eager) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | `bf16_fast` (`none`) | 85.28% -> 84.85% | 99.57% (1) | 0.00070 | 0.00426 | 0.01619 | 0.00003 | 0.7803 -> 0.7795 | 86.0% -> 86.0% | 0.00024 | 0.00159 |
 | `fp8` | 84.85% -> 85.28% | 98.70% (3) | 0.00507 | 0.02904 | 0.37562 | 0.00299 | 0.7810 -> 0.7791 | 84.0% -> 84.0% | 0.00091 | 0.00443 |
@@ -75,7 +75,24 @@ To isolate CUDA Graph bucket padding and replay behavior from quantization itsel
 | `nvfp4_fp8down` | 63.31 -> 10.94 ms (**5.79×**) | 66.55 -> 40.28 ms (**1.65×**) | 100.38 -> 100.52 ms (1.00×) | 82.37 -> 29.98 ms (**2.75×**) | 120.41 -> 87.17 ms (**1.38×**) |
 | `nvfp4` | 61.72 -> 10.11 ms (**6.11×**) | 64.63 -> 35.75 ms (**1.81×**) | 92.19 -> 91.74 ms (1.00×) | 80.08 -> 29.31 ms (**2.73×**) | 118.90 -> 82.38 ms (**1.44×**) |
 
-> **Key takeaway**: Bucket-padded CUDA Graph execution eliminates Python/Triton launch overhead on short-to-medium workloads (**3.78×–6.11×** faster on `short_300` and **2.20×–2.75×** faster on `img_1` for quantized modes) while matching eager latency at `long_4000` (`1.00×`). Small numeric differences between eager and bucketed CUDA Graph reflect sequence-length bucket padding changing cuBLASLt GEMM tiling/accumulation order (`Prob MAE 0.00070` in BF16, `0.00507` in FP8, `0.01374` in `nvfp4_fp8down`), with both eager and graph maintaining comparable task accuracy and localization mIoU. On live CUDA hardware, calling `apply_quantization` or `fuse_decision_model_projections` after prefill/graph initialization is also verified fail-closed with `0.0` output drift and preserved CUDA Graph hits on the existing `Predictor`.
+> **Key takeaway**: Bucket-padded CUDA Graph execution eliminates Python/Triton launch overhead on short-to-medium workloads (**3.78×–6.11×** faster on `short_300` and **2.20×–2.75×** faster on `img_1` for quantized modes) while matching eager latency at `long_4000` (`1.00×`). On live CUDA hardware, calling `apply_quantization` or `fuse_decision_model_projections` after prefill/graph initialization (on either root or inner submodules) is verified fail-closed with `0.0` output drift and preserved CUDA Graph hits on the existing `Predictor`.
+
+### 2.5 Root-Cause Isolation: Unpadded Eager vs Same-Bucket Padded Eager vs CUDA Graph Replay & Interleaved A/B/A
+
+To verify whether any cross-request state leaks during CUDA Graph replay or whether the Eager-vs-Graph delta originates purely from bucket sequence-length padding, each quantized mode (`nvfp4`, `nvfp4_fp8down`, `fp8`) was evaluated on the **exact same quantized model instance** across all 231 decision tasks (all `231/231` bucketed across 9 buckets `[256..4096]`, `0` fallbacks) under three execution paths, followed by interleaved `A / B / A` replay checks (same-bucket pairs, cross-bucket pairs, and forward-vs-reverse ordering on the top-12 highest-delta/flipped tasks):
+
+| Mode | Comparison (Exact Same Model Instance) | Flips (231) | Prob MAE | Prob P95 | Prob Max | KL Mean | Bit-Exact Tasks (`diff == 0`) | Interleaved `A/B/A` & Order `max_abs_diff` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `nvfp4` | `padded_eager` vs `unpadded_eager` | 8 | 0.016701 | 0.101216 | 0.749701 | 0.022122 | 0 / 231 | — |
+| `nvfp4` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000** (`14` same / `4` cross / `12` rev) |
+| `nvfp4_fp8down` | `padded_eager` vs `unpadded_eager` | 5 | 0.013739 | 0.081140 | 0.491171 | 0.015283 | 0 / 231 | — |
+| `nvfp4_fp8down` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000** (`13` same / `4` cross / `12` rev) |
+| `fp8` | `padded_eager` vs `unpadded_eager` | 3 | 0.005072 | 0.029044 | 0.375619 | 0.002989 | 0 / 231 | — |
+| `fp8` | **`graph_replay` vs `padded_eager`** | **0** | **0.000000** | **0.000000** | **0.000000** | **0.000000** | **231 / 231** | **0.00000000** (`14` same / `4` cross / `12` rev) |
+
+- **Zero CUDA Graph replay drift or state leak**: Across all 3 quantized modes (`693/693` task evaluations), actual CUDA Graph replay is **bit-for-bit identical** to same-bucket padded eager execution (`0` flips, `0.000000` MAE/P95/Max/KL), and every interleaved `A / B / A` and forward-vs-reverse replay check reports `max_abs_diff = 0.00000000`.
+- **100% bucket-padding attribution**: The entire numeric difference between unpadded eager and CUDA Graph replay arises from padding the sequence dimension `M` to the bucket length `B`, which changes cuBLASLt `_scaled_mm` GEMM tiling and accumulation order across 32 decoder layers.
+- **Default execution policy**: Because bucket padding introduces larger per-sample tail deltas under low-bit activations than BF16, active quantization (`effective_mode != "none"`) defaults to **unpadded eager execution (`cuda_graph="off"`)** unless the caller explicitly enables CUDA Graphs (`cuda_graph="lazy"` / `"auto"`, `--cuda-graph`, or `SENSENOVA_CUDA_GRAPH`). BF16 runs (`quantization="none"`, or `quantization="auto"` falling back to BF16) retain their existing CUDA Graph defaults (`lazy` in Python, `auto` in HTTP server). Callers prioritizing minimum short-sequence latency (**3.78×–6.11×** faster on `short_300`) can opt into CUDA Graph explicitly with full awareness of this padding trade-off.
 
 ## 3. Inference Latency, Memory Footprint & CUDA Graph Statistics
 

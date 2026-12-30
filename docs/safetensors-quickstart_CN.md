@@ -65,27 +65,39 @@ uv pip install --no-build-isolation "causal-conv1d>=1.5"
 | FP32 读出链路 | 全设备默认开启 | 在骨干转换为 `torch.bfloat16` 时保留 `final_norm`、`lm_head` 与四个 `ScalarHead` 的 `torch.float32` 参数、计算与输出精度，减少读出阶段的 16-bit 舍入平票。 |
 | FLA 调优缓存预填 | 未传 `--no-fast-kernels` 时开启 | 仅在单架构 CUDA 进程、所有可见 GPU 属性可读且已验证每块共享内存 `>=200 KiB`（如 NVIDIA H100 `sm_90` 227 KiB）、并且已安装版本、有序 `tuner.keys` 签名与正整数 `(num_warps, num_stages, num_ctas)` 严格匹配已验证组合（`flash-linear-attention 0.4.x` + `Triton 3.2.x`）时写入 8 个 FLA 内核的 12 条特化记录（共 `13` 个缓存键）。仓库 `uv.lock` 锁定的 `--extra cuda` 组合（`flash-linear-attention 0.6.2` / `Triton 3.9.0`）、每块共享内存 `<200 KiB` 或容量未知的显卡（如 `sm_89`、`sm_120`）、以及同进程混卡或任一可见卡属性查询异常的环境，均保守跳过预填（写入 `0` 个键）并直接走原生 Triton autotune。 |
 | 解码层 BF16 Prefill 融合 | 未传 `--no-fast-kernels` 时开启（CUDA BF16 + Triton） | 仅对解码层 `input_layernorm` 与 `post_attention_layernorm` 启用 `(1 + weight)` RMSNorm 融合，并将 `gate_proj.weight` 与 `up_proj.weight` 拼接为共享存储的 `packed_gate_up`（64 位行偏移 `silu(gate) * up`；超过 `32768` 词元时自动走分算分支）。初始化逐层拼接期间会短暂分配约 `90 MiB` 拼接缓冲，随后重绑为同一底层存储视图。 |
-| 离散分桶 CUDA Graph | CLI：`off`；Python：`lazy`；HTTP：`auto` | 提供 10 个离散序列长度桶（`192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`）共享图内存池捕获前向，每个已捕获分桶持有固定大小的输入、位置、掩码与 4 槽位读出静态缓冲，并在侧流完成预热同步。`auto` 模式下 HTTP 服务在绑定端口前显式预热 5 个常用分桶（`256, 512, 1024, 2048, 4096`），其余分桶在首次命中时按需捕获。超过 `4096` 词元、视频输入、非 CUDA 设备或检测到 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 时改走 Eager。环境变量 `SENSENOVA_CUDA_GRAPH=auto\|lazy\|off` 优先级高于命令行与 Python 参数（包括覆盖显式 `--cuda-graph off`）；`--no-fast-kernels` 仅关闭 FLA 预填与 Prefill 融合，关闭 CUDA Graph 需单独传 `--cuda-graph off`（且未设环境变量覆盖）。 |
+| 离散分桶 CUDA Graph | BF16 — CLI：`off`、Python：`lazy`、HTTP：`auto`；量化生效时默认 `off`（显式指定才开启） | 提供 10 个离散序列长度桶（`192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096`）共享图内存池捕获前向，每个已捕获分桶持有固定大小的输入、位置、掩码与 4 槽位读出静态缓冲，并在侧流完成预热同步。`auto` 模式下 HTTP 服务在绑定端口前显式预热 5 个常用分桶（`256, 512, 1024, 2048, 4096`），其余分桶在首次命中时按需捕获。当量化实际生效（`effective_mode != "none"`）时默认走无填充 Eager（`cuda_graph="off"`），需显式传 `cuda_graph="lazy"\|"auto"`、`--cuda-graph` 或设 `SENSENOVA_CUDA_GRAPH` 才启用 CUDA Graph；BF16 模式（含 `quantization="auto"` 回退至 BF16）保持原有默认策略不变。超过 `4096` 词元、视频输入、非 CUDA 设备或检测到 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 时改走 Eager。环境变量 `SENSENOVA_CUDA_GRAPH=auto\|lazy\|off` 优先级高于命令行与 Python 参数（包括覆盖显式 `--cuda-graph off`）；`--no-fast-kernels` 仅关闭 FLA 预填与 Prefill 融合，关闭 CUDA Graph 需单独传 `--cuda-graph off`（且未设环境变量覆盖）。 |
 | 可选 NVFP4 / FP8 量化 | 默认关闭（`none`） | 零外部依赖（不依赖 `torchao`）的加载后量化插件，基于原生 PyTorch `torch._scaled_mm` 与 Triton 内核支持 `none`、`auto`、`nvfp4_fp8down`、`nvfp4`、`fp8` 模式，并在量化前融合同源 QKV / GDN / GateUp 线性层（自动向 `install_fast_prefill` 传 `fuse_ffn=False`）。在 NVIDIA Blackwell（`sm_120`，如 RTX 5090）上，`auto` 自动启用 `nvfp4_fp8down`（NVFP4 W4A4 + FP8 `down_proj`）；在 Ada / Hopper（`sm_89` / `sm_90`）上自动选择 `fp8`；在不支持的 GPU、CPU 或 MPS 上，`auto` 优雅降级为 BF16（`none`）并在 `runtime_status()` / `/health` 中记录原因，而显式请求不可用模式时按 fail-closed 原则抛出 `RuntimeError`。词嵌入、所有归一化层（含 `final_norm`）、GDN `in_proj_a`/`in_proj_b`、视觉 `merger` 及全部五个 FP32 读出头（`lm_head`、`bbox_head`、`bbox_confidence_head`、`temporal_head`、`temporal_confidence_head`）均严格豁免量化并在量化后执行审计；量化权重与缩放因子缓冲同时受 `_apply()` 保护，不受 `.bfloat16()` / `.half()` / `.to()` 误转换影响。环境变量 `SENSENOVA_QUANTIZATION` 可覆盖命令行与参数默认值。 |
 
 ### 可选 GPU 量化（`sm_120` NVFP4 与 `sm_89+` FP8）
 
-量化默认关闭（`quantization="none"`），无需额外量化权重文件或 `torchao` 依赖。`sensenova_decision/fast_runtime/quantization/nvfp4.py` 采用可扩展 SM Backend 注册机制（`NVFP4BackendSpec`、`register_nvfp4_backend`、`resolve_nvfp4_backend`、`list_registered_nvfp4_backends`），首批内置注册 NVIDIA Blackwell `sm_120` 后端，`DirectFP8Linear` 通用支持 `sm_89+`；后续扩展其他 SM 架构仅需注册新后端，无需改动 `Predictor`、CLI、HTTP、`policy.py` 或 `fusion.py`。完整精度、校准、延迟与显存实测数据见 [Blackwell (`sm_120`) NVFP4 与 FP8 量化实测报告](nvfp4-quantization-report_CN.md)，也可直接运行 `python tests/benchmark_quantization.py --model ./models/SenseNova-Decision-4B` 复现：
+量化默认关闭（`quantization="none"`），无需额外量化权重文件或 `torchao` 依赖。当量化实际生效（`effective_mode != "none"`）时，`load_model()` / `Predictor` / `serve_sensenova_decision.py` 默认走无填充 Eager（`cuda_graph="off"`），避免序列分桶填充引入单题数值扰动；如需短序列极致加速（`short_300` 延迟降低 **3.78×–6.11×**，且 CUDA Graph 重放本身零状态泄漏、与同桶填充 Eager 逐位一致），可显式传入 `cuda_graph="lazy"` / `"auto"`、`--cuda-graph lazy|auto` 或设置 `SENSENOVA_CUDA_GRAPH`。`sensenova_decision/fast_runtime/quantization/nvfp4.py` 采用可扩展 SM Backend 注册机制（`NVFP4BackendSpec`、`register_nvfp4_backend`、`resolve_nvfp4_backend`、`list_registered_nvfp4_backends`），首批内置注册 NVIDIA Blackwell `sm_120` 后端，`DirectFP8Linear` 通用支持 `sm_89+`；后续扩展其他 SM 架构仅需注册新后端，无需改动 `Predictor`、CLI、HTTP、`policy.py` 或 `fusion.py`。完整精度、校准、延迟、显存与分桶填充/重放诊断见 [Blackwell (`sm_120`) NVFP4 与 FP8 量化实测报告](nvfp4-quantization-report_CN.md)，也可直接运行 `python tests/benchmark_quantization.py --model ./models/SenseNova-Decision-4B` 复现：
 
 ```bash
 # 按硬件自动选择（RTX 5090 sm_120 -> nvfp4_fp8down；sm_89/sm_90 -> fp8；其余设备优雅降级为 BF16）
 python inference.py --model_path ./models/SenseNova-Decision-4B --quantization auto --input examples/text.json
 
-# 在 Blackwell sm_120 上通过 HTTP 服务显式启用混合 NVFP4 + FP8 down_proj
+# 在 Blackwell sm_120 上通过 HTTP 服务显式启用混合 NVFP4 + FP8 down_proj（默认走 Eager）
 python serve_sensenova_decision.py --safetensors ./models/SenseNova-Decision-4B --quantization nvfp4_fp8down --port 18777
+
+# 量化模式下显式启用 CUDA Graph 以获取最低短序列延迟
+python serve_sensenova_decision.py --safetensors ./models/SenseNova-Decision-4B --quantization nvfp4_fp8down --cuda-graph auto --port 18777
 ```
 
 ```python
 from sensenova_decision import load_model
 
+# 量化生效时默认走无填充 Eager（cuda_graph="off"）；
+# 若 quantization="auto" 回退至 BF16，则自动保留 cuda_graph="lazy"。
 predictor = load_model(
     "./models/SenseNova-Decision-4B",
     quantization="auto",
+    fast_kernels=True,
+)
+
+# 或在量化模式下显式启用 CUDA Graph：
+predictor_graphed = load_model(
+    "./models/SenseNova-Decision-4B",
+    quantization="nvfp4_fp8down",
     fast_kernels=True,
     cuda_graph="lazy",
 )

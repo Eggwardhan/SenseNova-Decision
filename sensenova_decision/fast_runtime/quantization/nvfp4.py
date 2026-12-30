@@ -14,12 +14,13 @@ Implements:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import gc
 import time
 from typing import Any, Callable, Sequence
 
-from ..constants import DEFAULT_QUANTIZATION_MODE, resolve_quantization_mode
+from ..constants import DEFAULT_QUANTIZATION_MODE, resolve_quantization_mode, tag_module_tree_owner
 from .fusion import (
     _cuda_device_context,
     assert_model_ready_for_quantization,
@@ -1217,10 +1218,14 @@ def apply_quantization(
     assert_model_ready_for_quantization(model)
 
     target_device = _infer_device(model) if device is None else torch.device(device)
-    if target_device.type == "cuda" and torch.cuda.is_available():
-        target_device = _resolve_cuda_device(target_device)
+    cuda_available = False
+    if target_device.type == "cuda":
+        cuda_available = bool(torch.cuda.is_available())
+        if cuda_available:
+            target_device = _resolve_cuda_device(target_device)
 
-    with _cuda_device_context(target_device):
+    exec_ctx = _cuda_device_context(target_device) if cuda_available else nullcontext()
+    with exec_ctx:
         capabilities = probe_quantization_capabilities(
             target_device, run_kernel_probe=run_kernel_probe
         )
@@ -1295,9 +1300,10 @@ def apply_quantization(
             raise RuntimeError(f"Protected head FP32 audit failed: {head_audit['violations']}")
 
         setattr(model, "_quantization_active", True)
+        tag_module_tree_owner(model, "_sensenova_quant_owner_ref", model)
 
         gc.collect()
-        if target_device.type == "cuda" and torch.cuda.is_available():
+        if cuda_available:
             torch.cuda.empty_cache()
 
     return QuantizationReport(

@@ -6,6 +6,7 @@ from bisect import bisect_left
 import operator
 import os
 from typing import Any, Mapping, Sequence
+import weakref
 
 DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 WARMUP_GRAPH_BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096)
@@ -134,3 +135,29 @@ def build_bucket_mask_and_readout(
         "readout_slots": slots,
         "out_count": out_count,
     }
+
+
+def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
+    """Attach a weak reference to ``owner`` across ``root`` and all descendant modules."""
+    try:
+        ref = weakref.ref(owner)
+    except TypeError:
+        return
+    modules = root.modules() if hasattr(root, "modules") else (root,)
+    for mod in modules:
+        setattr(mod, attr_name, ref)
+
+
+def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
+    """Remove ``attr_name`` weak reference from ``root`` and descendants when pointing to ``owner``."""
+    modules = root.modules() if hasattr(root, "modules") else (root,)
+    for mod in modules:
+        ref = getattr(mod, attr_name, None)
+        if ref is None:
+            continue
+        target = ref() if callable(ref) else None
+        if target is None or target is owner:
+            try:
+                delattr(mod, attr_name)
+            except AttributeError:
+                pass

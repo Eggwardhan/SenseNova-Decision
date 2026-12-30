@@ -61,7 +61,7 @@ def load_model(
     *,
     profile="raw",
     fast_kernels=True,
-    cuda_graph="lazy",
+    cuda_graph=None,
     configured_cuda_graph=None,
     quantization="none",
     configured_quantization=None,
