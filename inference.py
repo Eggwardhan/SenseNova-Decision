@@ -17,10 +17,12 @@ from sensenova_decision.calibration import (
 )
 from sensenova_decision.coarse_to_fine import (
     DEFAULT_IMAGE_MAX_PIXELS,
+    DEFAULT_MAX_FORWARD_PASSES,
     HIGHRES_IMAGE_MAX_PIXELS,
     parse_coarse_to_fine_config,
     validate_c2f_compatibility,
     validate_image_max_pixels,
+    validate_max_forward_passes,
 )
 
 
@@ -55,6 +57,7 @@ class SenseNovaDecisionModel:
         calibrator=None,
         image_max_pixels=None,
         coarse_to_fine=None,
+        max_forward_passes=None,
     ):
         if batch_token_budget is not None:
             import warnings
@@ -79,6 +82,7 @@ class SenseNovaDecisionModel:
             and calibrator is None
             and image_max_pixels is None
             and coarse_to_fine is None
+            and max_forward_passes is None
         ):
             self.native = _load_model(self.model_dir, device, processor_path)
         else:
@@ -99,6 +103,7 @@ class SenseNovaDecisionModel:
                 calibrator=calibrator,
                 image_max_pixels=image_max_pixels,
                 coarse_to_fine=coarse_to_fine,
+                max_forward_passes=max_forward_passes,
             )
 
     @property
@@ -145,6 +150,7 @@ def load_model(
     calibrator=None,
     image_max_pixels=None,
     coarse_to_fine=None,
+    max_forward_passes=None,
 ):
     return SenseNovaDecisionModel(
         model_dir,
@@ -164,6 +170,7 @@ def load_model(
         calibrator=calibrator,
         image_max_pixels=image_max_pixels,
         coarse_to_fine=coarse_to_fine,
+        max_forward_passes=max_forward_passes,
     )
 
 
@@ -249,6 +256,14 @@ def build_parser():
         action="store_true",
         help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling",
     )
+    parser.add_argument(
+        "--max-forward-passes",
+        "--max_forward_passes",
+        dest="max_forward_passes",
+        type=int,
+        default=None,
+        help=f"Maximum forward passes per request across all questions, tiles and fallbacks (default: {DEFAULT_MAX_FORWARD_PASSES})",
+    )
     return parser
 
 
@@ -258,6 +273,7 @@ def main(argv=None):
     explicit_cli_profile = args.profile if getattr(args, "_explicit_profile", False) else None
     try:
         cli_max_pixels = validate_image_max_pixels(args.image_max_pixels, allow_none=True)
+        cli_max_passes = validate_max_forward_passes(args.max_forward_passes, allow_none=True)
         payload = (
             json.load(sys.stdin)
             if args.input == Path("-")
@@ -288,6 +304,7 @@ def main(argv=None):
             allow_request_profile=args.allow_request_profile,
             image_max_pixels=cli_max_pixels,
             coarse_to_fine=True if args.coarse_to_fine else None,
+            max_forward_passes=cli_max_passes,
         )
         prediction = model.predict(
             payload,

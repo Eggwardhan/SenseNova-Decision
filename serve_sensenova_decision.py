@@ -39,10 +39,12 @@ from sensenova_decision.calibration import (
 )
 from sensenova_decision.coarse_to_fine import (
     DEFAULT_IMAGE_MAX_PIXELS,
+    DEFAULT_MAX_FORWARD_PASSES,
     HIGHRES_IMAGE_MAX_PIXELS,
     parse_coarse_to_fine_config,
     validate_c2f_compatibility,
     validate_image_max_pixels,
+    validate_max_forward_passes,
 )
 from sensenova_decision.fast_runtime.constants import (
     WARMUP_GRAPH_BUCKETS,
@@ -554,6 +556,9 @@ class SafetensorsWorker(Backend):
         self.allow_request_profile = bool(getattr(args, "allow_request_profile", False))
         self.image_max_pixels = validate_image_max_pixels(getattr(args, "image_max_pixels", None), allow_none=True)
         self.coarse_to_fine_enabled = bool(getattr(args, "coarse_to_fine", False))
+        self.max_forward_passes = validate_max_forward_passes(
+            getattr(args, "max_forward_passes", None), allow_none=True
+        )
         self.primary_model = getattr(args, "model_name", MODEL) or MODEL
         self.name = self.primary_model
 
@@ -622,6 +627,7 @@ class SafetensorsWorker(Backend):
             calibrator=shared_calibrator,
             image_max_pixels=self.image_max_pixels,
             coarse_to_fine=self.coarse_to_fine_enabled,
+            max_forward_passes=self.max_forward_passes,
         )
         status_fn = getattr(loaded, "runtime_status", None)
         if callable(status_fn):
@@ -690,6 +696,9 @@ class SafetensorsWorker(Backend):
                         default_coarse_max_pixels=self.image_max_pixels or DEFAULT_IMAGE_MAX_PIXELS,
                     ).to_dict(),
                 )
+            ),
+            "max_forward_passes": runtime.get(
+                "max_forward_passes", self.max_forward_passes or DEFAULT_MAX_FORWARD_PASSES
             ),
         }
 
@@ -1190,6 +1199,12 @@ def parse_args(argv=None):
         action="store_true",
         help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling by default",
     )
+    parser.add_argument(
+        "--max-forward-passes",
+        type=int,
+        default=None,
+        help=f"Maximum forward passes per request across all questions, tiles and fallbacks (default: {DEFAULT_MAX_FORWARD_PASSES})",
+    )
     parser.add_argument("--media-root", type=Path, help="Restrict server-side media paths to this directory")
     parser.add_argument("--max-request-mib", type=int, default=256)
     parser.add_argument("--max-inflight", type=int, default=64)
@@ -1212,16 +1227,22 @@ def parse_args(argv=None):
         or args.allow_request_profile
         or args.image_max_pixels is not None
         or args.coarse_to_fine
+        or args.max_forward_passes is not None
         or args.model_name != MODEL
     ):
         parser.error(
             "--profile, --enable-profile-routes, --cuda-graph, --no-fast-kernels, "
-            "--allow-request-profile, --image-max-pixels, --coarse-to-fine "
+            "--allow-request-profile, --image-max-pixels, --coarse-to-fine, --max-forward-passes "
             "and non-default --model-name require --safetensors"
         )
     if args.image_max_pixels is not None:
         try:
             validate_image_max_pixels(args.image_max_pixels)
+        except ValueError as error:
+            parser.error(str(error))
+    if args.max_forward_passes is not None:
+        try:
+            validate_max_forward_passes(args.max_forward_passes)
         except ValueError as error:
             parser.error(str(error))
     if not 0 <= args.port <= 65535 or args.max_request_mib < 1 or args.max_inflight < 1:

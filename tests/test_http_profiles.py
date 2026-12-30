@@ -65,6 +65,7 @@ class _DeterministicPredictorDouble:
         calibrator=None,
         image_max_pixels=None,
         coarse_to_fine=None,
+        max_forward_passes=None,
         fixed_noul=0.5,
         fixed_box_conf=0.75,
         sleep_s=0.0,
@@ -72,7 +73,9 @@ class _DeterministicPredictorDouble:
     ):
         from sensenova_decision.coarse_to_fine import (
             DEFAULT_IMAGE_MAX_PIXELS,
+            DEFAULT_MAX_FORWARD_PASSES,
             parse_coarse_to_fine_config,
+            validate_max_forward_passes,
         )
 
         self.profile = profile
@@ -88,6 +91,9 @@ class _DeterministicPredictorDouble:
         )
         self.coarse_to_fine = parse_coarse_to_fine_config(
             coarse_to_fine, default_coarse_max_pixels=self.image_max_pixels
+        )
+        self.max_forward_passes = validate_max_forward_passes(
+            DEFAULT_MAX_FORWARD_PASSES if max_forward_passes is None else max_forward_passes
         )
         self.enable_profile_routes = enable_profile_routes
         self.allow_request_profile = allow_request_profile
@@ -165,6 +171,7 @@ class _DeterministicPredictorDouble:
             "readout_precision": {h: dict(precision_entry) for h in heads},
             "image_max_pixels": self.image_max_pixels,
             "coarse_to_fine": self.coarse_to_fine.to_dict(),
+            "max_forward_passes": self.max_forward_passes,
         }
 
     def close(self):

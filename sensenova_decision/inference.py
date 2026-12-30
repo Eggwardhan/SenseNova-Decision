@@ -20,14 +20,16 @@ from .calibration import (
 )
 from .coarse_to_fine import (
     CoarseToFineConfig,
+    DEFAULT_PATCH_STRIDE,
+    ForwardPassBudget,
     load_checkpoint_image_max_pixels,
     parse_coarse_to_fine_config,
     resolve_predictor_defaults,
     resolve_request_options,
     run_coarse_to_fine_bbox,
-    should_trigger_viewport_tiling,
     validate_c2f_compatibility,
     validate_image_max_pixels,
+    validate_max_forward_passes,
 )
 from .media import _image as _decode_rgb_image
 from .processing import DecisionProcessor, _structured_image
@@ -150,6 +152,7 @@ class Predictor:
         calibrator=None,
         image_max_pixels=None,
         coarse_to_fine=None,
+        max_forward_passes=None,
     ):
         self.model = model
         self.processor = processor
@@ -159,8 +162,13 @@ class Predictor:
         self.base_model = str(base_model)
         self.enable_profile_routes = bool(enable_profile_routes)
         self.allow_request_profile = bool(allow_request_profile)
-        self.image_max_pixels, self.coarse_to_fine = resolve_predictor_defaults(
-            self.processor, image_max_pixels, coarse_to_fine
+        (
+            self.image_max_pixels,
+            self._encode_image_max_pixels,
+            self.coarse_to_fine,
+            self.max_forward_passes,
+        ) = resolve_predictor_defaults(
+            self.processor, image_max_pixels, coarse_to_fine, max_forward_passes
         )
         self.fast_kernels = bool(fast_kernels)
         raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
@@ -259,6 +267,7 @@ class Predictor:
             "readout_precision": {k: dict(v) for k, v in self.readout_precision.items()},
             "image_max_pixels": self.image_max_pixels,
             "coarse_to_fine": self.coarse_to_fine.to_dict(),
+            "max_forward_passes": self.max_forward_passes,
         }
 
     def close(self) -> None:
@@ -282,7 +291,9 @@ class Predictor:
                 raise InputValidationError("Invalid image data") from exc
             raise
 
-    def _run_c2f_question(self, question, ctx, cfg: CoarseToFineConfig) -> tuple[dict, int]:
+    def _run_c2f_question(
+        self, question, ctx, cfg: CoarseToFineConfig, budget: ForwardPassBudget
+    ) -> dict:
         prompt, source, is_struct = ctx
         try:
             pil_img = _decode_rgb_image(_structured_image(source) if is_struct else source)
@@ -298,9 +309,30 @@ class Predictor:
             return self.model(enc, None), int(enc.inputs["input_ids"].numel())
 
         coarse_result = None
-        if question is not None and not (cfg.viewport_mode == "scan" and should_trigger_viewport_tiling(*pil_img.size, cfg)):
-            coarse_result = (self.model(question, None), int(question.inputs["input_ids"].numel()))
-        return run_coarse_to_fine_bbox(pil_img, _single_pass, cfg, coarse_result=coarse_result)
+        if question is not None:
+            if not budget.consume(is_question_base=True):
+                raise InputValidationError(f"Request exceeded max_forward_passes ({budget.limit})")
+            coarse_toks = int(question.inputs["input_ids"].numel())
+            coarse_ans = self.model(question, None)
+            budget.record_tokens(coarse_toks)
+            coarse_result = (coarse_ans, coarse_toks)
+        img_proc = getattr(getattr(self.processor, "processor", None), "image_processor", None)
+        stride = (
+            int(img_proc.patch_size) * int(img_proc.merge_size)
+            if img_proc is not None and hasattr(img_proc, "patch_size") and hasattr(img_proc, "merge_size")
+            else DEFAULT_PATCH_STRIDE
+        )
+        min_toks = int(getattr(self.processor, "settings", {}).get("image_min_tokens", 64))
+        ans, _ = run_coarse_to_fine_bbox(
+            pil_img,
+            _single_pass,
+            cfg,
+            coarse_result=coarse_result,
+            budget=budget,
+            patch_stride=stride,
+            min_image_pixels=min_toks * stride * stride,
+        )
+        return ans
 
     @torch.inference_mode()
     @_memory_hint(loading=False)
@@ -346,28 +378,44 @@ class Predictor:
         assert effective_profile is not None
 
         with self._predict_lock:
+            raw_qs = encode_payload.get("questions")
+            if isinstance(raw_qs, (dict, list)) and len(raw_qs) > self.max_forward_passes:
+                raise InputValidationError(
+                    f"Request has {len(raw_qs)} questions, exceeding max_forward_passes ({self.max_forward_passes})"
+                )
             bbox_contexts = {} if eff_c2f.enabled else None
+            base_px = req_px if req_px is not None else self._encode_image_max_pixels
+            effective_base_px = base_px if base_px is not None else self.image_max_pixels
             encode_kwargs = {}
+            if base_px is not None:
+                encode_kwargs["image_max_pixels"] = base_px
             if eff_c2f.enabled:
                 encode_kwargs.update(
-                    image_max_pixels=eff_c2f.coarse_max_pixels,
                     _bbox_contexts=bbox_contexts,
-                    _defer_bbox=(eff_c2f.viewport_mode == "scan"),
+                    _defer_bbox=(
+                        eff_c2f.viewport_mode == "scan"
+                        or eff_c2f.coarse_max_pixels != effective_base_px
+                    ),
                 )
-            elif req_px is not None:
-                encode_kwargs["image_max_pixels"] = req_px
             encoded_questions = self._encode_checked(encode_payload, **encode_kwargs)
+            budget = ForwardPassBudget(
+                self.max_forward_passes, total_questions=len(encoded_questions)
+            )
 
             raw_answers = {}
-            tokens = 0
             for qid, question in encoded_questions:
                 if bbox_contexts is not None and qid in bbox_contexts:
-                    ans, q_tokens = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f)
+                    ans = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f, budget)
                 else:
+                    if not budget.consume(is_question_base=True):
+                        raise InputValidationError(
+                            f"Request exceeded max_forward_passes ({budget.limit})"
+                        )
                     q_tokens = int(question.inputs["input_ids"].numel())
                     ans = self.model(question, encode_payload["questions"][qid].get("criteria"))
-                tokens += q_tokens
+                    budget.record_tokens(q_tokens)
                 raw_answers[qid] = ans
+            tokens = budget.input_tokens
             answers, profile_meta = self.calibrator.apply_answers_with_meta(
                 raw_answers, profile=effective_profile
             )
@@ -426,6 +474,7 @@ def load_model(
     calibrator=None,
     image_max_pixels=None,
     coarse_to_fine=None,
+    max_forward_passes=None,
 ) -> Predictor:
     """Load a local model.safetensors file or a directory containing it."""
     path = Path(model_path).expanduser()
@@ -443,6 +492,7 @@ def load_model(
     if override_px is not None:
         head["image_max_pixels"] = override_px
     parse_coarse_to_fine_config(coarse_to_fine)
+    validate_max_forward_passes(max_forward_passes, allow_none=True)
     processor = AutoProcessor.from_pretrained(
         _processor_path(path.parent, processor_path), local_files_only=True, trust_remote_code=False
     )
@@ -480,4 +530,5 @@ def load_model(
         calibrator=calibrator,
         image_max_pixels=override_px,
         coarse_to_fine=coarse_to_fine,
+        max_forward_passes=max_forward_passes,
     )

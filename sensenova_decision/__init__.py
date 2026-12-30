@@ -76,6 +76,7 @@ def load_model(
     calibrator=None,
     image_max_pixels=None,
     coarse_to_fine=None,
+    max_forward_passes=None,
 ):
     """Load local weights. Import the PyTorch runtime only for inference."""
     from .inference import load_model as load
@@ -97,6 +98,7 @@ def load_model(
         calibrator=calibrator,
         image_max_pixels=image_max_pixels,
         coarse_to_fine=coarse_to_fine,
+        max_forward_passes=max_forward_passes,
     )
 
 

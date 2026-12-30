@@ -444,7 +444,7 @@ class DecisionProcessor:
             prompt, keys = self._render(question, evidence, order, video, structured)
             if _bbox_contexts is not None and kind == "bbox" and len(images) == 1:
                 _bbox_contexts[qid] = (prompt, images[0], structured)
-                if all_single_bbox:
+                if _defer_bbox:
                     yield qid, None
                     continue
             ids = self._ids(prompt)

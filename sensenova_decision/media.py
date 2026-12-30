@@ -18,6 +18,7 @@ from . import InputValidationError
 from .coarse_to_fine import (
     MAX_IMAGE_MAX_PIXELS,
     MIN_IMAGE_MAX_PIXELS,
+    compute_image_grid_size,
     validate_image_max_pixels,
 )
 
@@ -78,19 +79,8 @@ def _image(value, *, video_frame=False):
 
 
 def _image_size(size, stride, minimum, maximum):
-    """Snap a still image to the patch grid, then enforce the pixel budget."""
-    def snap(scale, quantize):
-        return tuple(stride * max(1, quantize(side * scale / stride)) for side in size)
-
-    nearest = snap(1, round)
-    pixels = math.prod(nearest)
-    if minimum <= pixels <= maximum:
-        return nearest
-
-    # Scale the original dimensions. Dividing by the reciprocal can move
-    # a dimension across a patch boundary through floating-point rounding.
-    target, quantize = (maximum, math.floor) if pixels > maximum else (minimum, math.ceil)
-    return snap(math.sqrt(target / math.prod(size)), quantize)
+    """Snap a still image to the patch grid, strictly enforcing the pixel cap."""
+    return compute_image_grid_size(size, stride, minimum, maximum)
 
 
 def prepare_images(processor, sources, settings, head, token_limit, *, image_max_pixels=None):
@@ -120,6 +110,12 @@ def prepare_images(processor, sources, settings, head, token_limit, *, image_max
             )
         images.append(image.resize(target, Image.Resampling.BICUBIC))
     batch = processor(images=images, do_resize=False, return_tensors="pt")
+    patch_area = processor.patch_size**2
+    for thw in batch["image_grid_thw"].tolist():
+        if int(thw[1]) * int(thw[2]) * patch_area > maximum:
+            raise InputValidationError(
+                f"Processed image patch grid exceeds image_max_pixels ({maximum})"
+            )
     return {key: batch[key] for key in ("pixel_values", "image_grid_thw")}
 
 

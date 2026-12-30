@@ -27,11 +27,14 @@ from sensenova_decision import (
     InputValidationError,
 )
 from sensenova_decision.coarse_to_fine import (
+    DEFAULT_MAX_FORWARD_PASSES,
+    ForwardPassBudget,
     MIN_IMAGE_MAX_PIXELS,
     build_guided_viewport_tiles,
     build_refinement_crop,
     build_viewport_tiles,
     canonicalize_bbox,
+    compute_image_grid_size,
     load_checkpoint_image_max_pixels,
     map_bbox_to_crop,
     parse_coarse_to_fine_config,
@@ -40,6 +43,7 @@ from sensenova_decision.coarse_to_fine import (
     should_trigger_viewport_tiling,
     unmap_bbox_from_crop,
     validate_image_max_pixels,
+    validate_max_forward_passes,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,13 +168,15 @@ class CoarseToFineCoreTests(unittest.TestCase):
         self.assertFalse(should_trigger_viewport_tiling(DEFAULT_IMAGE_MAX_PIXELS + 1, 100, cfg_top))
         self.assertEqual(len(build_guided_viewport_tiles(1280, 8000, (0.2, 0.5, 0.4, 0.52), cfg_top)), 2)
 
-        # Trigger table
+        # Trigger table (processed-resolution smallness + crop-with-margin enclosure)
         cfg = CoarseToFineConfig(enabled=True)
         self.assertFalse(should_trigger_refinement(3840, 2160, (0.1, 0.1, 0.12, 0.12), 0.2, CoarseToFineConfig(enabled=False)))
         self.assertFalse(should_trigger_refinement(1280, 720, (0.1, 0.1, 0.12, 0.12), 0.2, cfg))
         self.assertTrue(should_trigger_refinement(3840, 2160, (0.1, 0.1, 0.14, 0.14), 0.9, cfg))
         self.assertFalse(should_trigger_refinement(1920, 1080, (0.05, 0.05, 0.85, 0.85), 0.9, cfg))
-        self.assertTrue(should_trigger_refinement(1920, 1080, (0.1, 0.1, 0.7, 0.7), 0.3, cfg))
+        self.assertFalse(should_trigger_refinement(1920, 1080, (0.1, 0.1, 0.7, 0.7), 0.3, cfg))  # Large at processed res
+        self.assertTrue(should_trigger_refinement(3840, 2160, (0.1, 0.1, 0.25, 0.22), 0.3, cfg))  # Small at processed res
+        self.assertFalse(should_trigger_refinement(1280, 4000, (0.1, 0.15, 0.9, 0.55), 0.3, cfg))  # Tall target cannot fit with margin
 
         # Disabled zero-drift passthrough vs two-stage 4K crop-refine-unmap
         gt = (0.712, 0.341, 0.738, 0.372)
@@ -215,21 +221,117 @@ class CoarseToFineCoreTests(unittest.TestCase):
             run_coarse_to_fine_bbox(_StubImage(1280, 6000), val_err_runner, cfg_top)
         self.assertEqual(val_calls[0], 1)
 
-        # Guided & scan modes on tall image
+        # Guided & scan modes on tall image (small target inside viewport)
         tall_gt = (0.30, 0.62, 0.55, 0.65)
         tall_img = _StubImage(1280, 6000)
         for mode in ("guided", "scan"):
-            c_mode = CoarseToFineConfig(enabled=True, viewport_mode=mode, max_tiles=5)
-            def tall_runner(im: _StubImage, _px: int):
+            c_mode = CoarseToFineConfig(enabled=True, viewport_mode=mode, max_tiles=6)
+            mode_calls = [0]
+
+            def tall_runner(im: _StubImage, _px: int, mc=mode_calls):
+                mc[0] += 1
                 if im.size == (1280, 6000):
                     return _bbox_ans((0.28, 0.61, 0.56, 0.66), 0.45), 1600
                 win = CropWindow(im.origin[0], im.origin[1], im.origin[0] + im.size[0], im.origin[1] + im.size[1], 1280, 6000)
-                if win.y1_px <= 0.5 * (tall_gt[1] + tall_gt[3]) * 6000 <= win.y2_px:
+                if win.y1_px + 50 <= 0.5 * (tall_gt[1] + tall_gt[3]) * 6000 <= win.y2_px - 50:
                     return _bbox_ans(map_bbox_to_crop(tall_gt, win), 0.90), 1400
                 return _bbox_ans((0.1, 0.1, 0.2, 0.2), 0.15), 1400
+
             out, _ = run_coarse_to_fine_bbox(tall_img, tall_runner, c_mode)
+            if mode == "guided":
+                self.assertEqual(mode_calls[0], 2)  # Whole image + single refinement pass
             for k, exp in zip(("x1", "y1", "x2", "y2"), tall_gt, strict=True):
                 self.assertLess(abs(out["bbox"][k] - exp), 1e-6)
+
+    def test_boundary_clipping_degeneracy_and_scan_fallback_regressions(self):
+        # Controlled tall-image counterexample: target taller than viewport must keep IoU=1.0 coarse box
+        tall = _StubImage(1280, 4000)
+        large_gt = (0.10, 0.15, 0.90, 0.55)  # 1024x1600px (> 1280px tile height)
+
+        def clipped_runner(im: _StubImage, _px: int):
+            if im.size == (1280, 4000):
+                return _bbox_ans(large_gt, 0.88), 1600
+            win = CropWindow(im.origin[0], im.origin[1], im.origin[0] + im.size[0], im.origin[1] + im.size[1], 1280, 4000)
+            # Clipped intersection of large_gt with the tile touches tile's internal crop edge
+            return _bbox_ans(map_bbox_to_crop(large_gt, win, clamp=True), 0.92), 1400
+
+        for mode in ("guided", "scan"):
+            c_mode = CoarseToFineConfig(enabled=True, viewport_mode=mode, max_tiles=5)
+            out, toks = run_coarse_to_fine_bbox(tall, clipped_runner, c_mode)
+            self.assertEqual(tuple(out["bbox"].values()), large_gt)
+            if mode == "scan":
+                # 4 covering tiles (4 * 1400) + full-image fallback (1600) = 7200
+                self.assertEqual(toks, 4 * 1400 + 1600)
+            else:
+                # Guided skips refinement immediately since large target does not fit with margin
+                self.assertEqual(toks, 1600)
+
+        # Uncoverable tall scan falls back directly to full image without scanning partial tiles
+        huge = _StubImage(1280, 40600)
+        for policy in ("top_contiguous", "uniform_native"):
+            seen = []
+            def uncoverable_runner(im: _StubImage, _px: int, s=seen):
+                s.append(im.size)
+                return _bbox_ans((0.1, 0.7, 0.9, 0.95), 0.85), 1600
+            out, toks = run_coarse_to_fine_bbox(
+                huge, uncoverable_runner, CoarseToFineConfig(enabled=True, viewport_mode="scan", max_tiles=6, scan_overflow_policy=policy)
+            )
+            self.assertEqual((seen, toks, out["bbox"]["y1"]), ([(1280, 40600)], 1600, 0.7))
+
+        # Internal crop boundary touch & degenerate boxes keep coarse; true outer image edge is accepted
+        img_4k = _StubImage(3840, 2160)
+        cfg = CoarseToFineConfig(enabled=True)
+        coarse_mid = (0.45, 0.45, 0.49, 0.49)
+        for bad_local in (
+            (0.0, 0.3, 0.4, 0.6), (0.3, 0.005, 0.5, 0.5), (0.5, 0.3, 0.995, 0.6), (0.3, 0.5, 0.5, 1.0),  # internal edges
+            (0.4, 0.4, 0.4, 0.5), (0.01, 0.01, 0.99, 0.99), (-0.2, 0.2, 0.4, 0.5),  # degenerate
+        ):
+            with self.subTest(bad_local=bad_local):
+                calls = [0]
+                def guard_runner(_im, _px, bl=bad_local, c=calls):
+                    c[0] += 1
+                    return (_bbox_ans(coarse_mid, 0.75), 1600) if c[0] == 1 else (_bbox_ans(bl, 0.95), 1200)
+                out, toks = run_coarse_to_fine_bbox(img_4k, guard_runner, cfg)
+                self.assertEqual((tuple(out["bbox"].values()), toks), (coarse_mid, 2800))
+
+        # True outer image corner (x1=0, y1=0) is NOT an internal crop boundary and IS accepted
+        edge_gt = (0.0, 0.0, 0.03, 0.04)
+        edge_coarse = (0.0, 0.0, 0.04, 0.05)
+        edge_calls = [0]
+        def outer_edge_runner(im: _StubImage, _px: int):
+            edge_calls[0] += 1
+            if edge_calls[0] == 1:
+                return _bbox_ans(edge_coarse, 0.60), 1600
+            win = CropWindow(im.origin[0], im.origin[1], im.origin[0] + im.size[0], im.origin[1] + im.size[1], 3840, 2160)
+            return _bbox_ans(map_bbox_to_crop(edge_gt, win), 0.92), 1200
+        edge_out, edge_toks = run_coarse_to_fine_bbox(img_4k, outer_edge_runner, cfg)
+        self.assertEqual(edge_toks, 2800)
+        for k, exp in zip(("x1", "y1", "x2", "y2"), edge_gt, strict=True):
+            self.assertLess(abs(edge_out["bbox"][k] - exp), 1e-6)
+
+    def test_grid_pixel_cap_and_forward_pass_budget(self):
+        # Actual patch grid must NEVER exceed maximum even on extreme aspect ratios
+        for size in ((50, 200_000), (128, 30_000), (200_000, 40), (3840, 2160), (1280, 4000), (1, 10), (77, 19_999)):
+            for maximum in (MIN_IMAGE_MAX_PIXELS, MIN_IMAGE_MAX_PIXELS + 1, DEFAULT_IMAGE_MAX_PIXELS, HIGHRES_IMAGE_MAX_PIXELS):
+                with self.subTest(size=size, maximum=maximum):
+                    w, h = compute_image_grid_size(size, 32, MIN_IMAGE_MAX_PIXELS, maximum)
+                    self.assertEqual((w % 32, h % 32), (0, 0))
+                    self.assertGreaterEqual(min(w, h), 32)
+                    self.assertLessEqual(w * h, maximum)
+
+        # ForwardPassBudget validation and multi-question reservation
+        for bad in (0, -1, True, "4"):
+            with self.subTest(bad=bad), self.assertRaises(InputValidationError):
+                validate_max_forward_passes(bad)
+        with self.assertRaises(InputValidationError):
+            ForwardPassBudget(2, total_questions=3)
+        b = ForwardPassBudget(3, total_questions=2)
+        self.assertEqual(b.extra_remaining, 1)
+        self.assertTrue(b.consume(is_question_base=True))
+        self.assertTrue(b.consume(is_question_base=False))
+        self.assertFalse(b.consume(is_question_base=False))  # 1 pass stays reserved for Q2
+        self.assertTrue(b.consume(is_question_base=True))
+        self.assertEqual(b.used, 3)
 
 
 class CLIAndOpenAPITests(unittest.TestCase):
@@ -250,8 +352,16 @@ class CLIAndOpenAPITests(unittest.TestCase):
             self.assertIn("coarse_to_fine", schemas[name]["properties"])
         self.assertNotIn("coarse_to_fine", schemas["ChoiceRequest"]["properties"])
         self.assertIn("coarse_to_fine", schemas["HealthStatus"]["properties"])
+        self.assertIn("max_forward_passes", schemas["HealthStatus"]["properties"])
+        self.assertNotIn("max_forward_passes", schemas["CoarseToFineConfig"]["properties"])
 
-        for bad_argv in (["--image-max-pixels", "3276800"], ["--coarse-to-fine"], ["--safetensors", "/tmp/m.safetensors", "--image-max-pixels", "9999999"]):
+        for bad_argv in (
+            ["--image-max-pixels", "3276800"],
+            ["--coarse-to-fine"],
+            ["--max-forward-passes", "8"],
+            ["--safetensors", "/tmp/m.safetensors", "--image-max-pixels", "9999999"],
+            ["--safetensors", "/tmp/m.safetensors", "--max-forward-passes", "0"],
+        ):
             with self.subTest(bad_argv=bad_argv), self.assertRaises(SystemExit), patch("sys.stderr"):
                 server_mod.parse_args(bad_argv)
 
@@ -362,17 +472,130 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
             scan_pred.predict({"state": "Two", "images": [img_4k, img_4k], "questions": {"t": {"type": "bbox", "image": 0, "instructions": "Find"}}})
         self.assertEqual(scan_pred.predict({"state": "Warmup", "questions": {"r": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}})["answers"]["r"]["choice"], "a")
 
+    def test_mixed_task_isolation_shared_processor_and_request_budget(self):
+        from PIL import Image
+        import torch
+        from sensenova_decision.inference import Predictor
+        from sensenova_decision.media import prepare_images
+
+        encoder = self._build_processor()
+        # 1) Actual processed patch grid strictly <= image_max_pixels on extreme tall image (within 200:1 media limit)
+        extreme = Image.new("RGB", (128, 25_000), (10, 20, 30))
+        feats = prepare_images(
+            encoder.processor.image_processor, [extreme], encoder.settings, encoder.head, encoder.max_ctx,
+            image_max_pixels=MIN_IMAGE_MAX_PIXELS,
+        )
+        thw = feats["image_grid_thw"][0].tolist()
+        self.assertLessEqual(int(thw[1]) * int(thw[2]) * 16**2, MIN_IMAGE_MAX_PIXELS)
+
+        # 2) Shared processor is NEVER mutated across Predictor instances
+        img_4k = Image.new("RGB", (3840, 2160), (20, 40, 60))
+        class _RecordingModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.zeros(1))
+                self.calls = []  # (kind, img_tokens, total_input_tokens)
+
+            def forward(self, question, criteria=None):
+                img_toks = int(question.inputs["mm_token_type_ids"].sum())
+                tot_toks = int(question.inputs["input_ids"].numel())
+                self.calls.append((question.kind, img_toks, tot_toks))
+                if question.kind == "choice":
+                    keys = list(criteria)
+                    return {"type": "choice", "choice": keys[0], "probabilities": {k: 1.0 / len(keys) for k in keys}, "confidence": 0.7}
+                return _bbox_ans((0.45, 0.45, 0.48, 0.48), 0.70)
+
+        rec = _RecordingModel()
+        p_low = Predictor(rec, encoder, fast_kernels=False, cuda_graph="off", image_max_pixels=1_000_000)
+        p_hi = Predictor(rec, encoder, fast_kernels=False, cuda_graph="off", image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
+        p_def = Predictor(rec, encoder, fast_kernels=False, cuda_graph="off")
+        self.assertEqual(encoder.head["image_max_pixels"], DEFAULT_IMAGE_MAX_PIXELS)
+
+        choice_req = {"state": "Inspect.", "images": [img_4k], "questions": {"c": {"type": "choice", "criteria": {"a": "A", "b": "B"}}}}
+        for pred, expected_band in ((p_low, (900, 1000)), (p_hi, (3000, 3200)), (p_def, (1500, 1600)), (p_low, (900, 1000))):
+            rec.calls.clear()
+            pred.predict(choice_req)
+            self.assertTrue(expected_band[0] <= rec.calls[0][1] <= expected_band[1], rec.calls)
+
+        # 3) Mixed native & structured requests: coarse_max_pixels affects ONLY eligible bbox/box, NOT choice
+        rec.calls.clear()
+        mixed_native = {
+            "state": "Inspect.",
+            "images": [img_4k],
+            "questions": {
+                "q_choice": {"type": "choice", "criteria": {"a": "A", "b": "B"}},
+                "q_bbox": {"type": "bbox", "image": 0, "instructions": "Button"},
+            },
+            "coarse_to_fine": {"enabled": True, "coarse_max_pixels": 1_000_000},
+        }
+        out_mix = p_hi.predict(mixed_native)
+        self.assertEqual(len(rec.calls), 3)  # choice @ 3.28M, bbox coarse @ 1M, bbox refine
+        self.assertGreater(rec.calls[0][1], 3000)  # Choice stayed at 3.28M!
+        self.assertLessEqual(rec.calls[1][1], 1000)  # BBox coarse used 1.0M!
+        self.assertEqual(out_mix["usage"]["input_tokens"], sum(c[2] for c in rec.calls))
+
+        buf = BytesIO()
+        Image.new("RGB", (1568, 1568), (20, 40, 60)).save(buf, format="PNG")
+        b64_struct = base64.b64encode(buf.getvalue()).decode()
+        rec.calls.clear()
+        mixed_struct = {
+            "state": "Inspect s1.",
+            "assets": {"s1": {"format": "png", "data_base64": b64_struct}},
+            "questions": {
+                "q_box": {"type": "box", "instructions": "Button"},
+                "q_choice": {"type": "choice", "criteria": {"a": "A", "b": "B"}},
+            },
+            "coarse_to_fine": {"enabled": True, "coarse_max_pixels": 1_000_000},
+        }
+        out_smix = p_hi.predict(mixed_struct)
+        self.assertEqual(len(rec.calls), 3)
+        self.assertLessEqual(rec.calls[0][1], 1000)  # Box coarse used 1.0M
+        self.assertGreater(rec.calls[2][1], 2200)  # Choice stayed at 3.28M (~2401 tokens on 1568x1568)!
+        self.assertEqual(out_smix["usage"]["input_tokens"], sum(c[2] for c in rec.calls))
+
+        # 4) Server-controlled max_forward_passes caps multi-question C2F & counts all tokens accurately
+        rec.calls.clear()
+        p_cap = Predictor(rec, encoder, fast_kernels=False, cuda_graph="off", max_forward_passes=4)
+        multi_bbox = {
+            "state": "Find all.",
+            "images": [img_4k],
+            "questions": {f"q{i}": {"type": "bbox", "image": 0, "instructions": f"Item {i}"} for i in range(3)},
+            "coarse_to_fine": True,
+        }
+        out_cap = p_cap.predict(multi_bbox)
+        self.assertEqual(len(rec.calls), 4)  # 3 base + 1 extra refine = 4 strictly capped
+        self.assertEqual(set(out_cap["answers"]), {"q0", "q1", "q2"})
+        self.assertEqual(out_cap["usage"]["input_tokens"], sum(c[2] for c in rec.calls))
+
+        # Questions > max_forward_passes rejected before any forward pass runs
+        rec.calls.clear()
+        too_many = {
+            "state": "Too many.",
+            "images": [img_4k],
+            "questions": {f"q{i}": {"type": "bbox", "image": 0, "instructions": f"Item {i}"} for i in range(5)},
+        }
+        with self.assertRaises(InputValidationError):
+            p_cap.predict(too_many)
+        self.assertEqual(len(rec.calls), 0)
+
     def test_cli_and_http_loopback_200_and_400(self):
         import inference as cli_mod
         from tests.test_http_profiles import _running_safetensors_http_server
 
-        args = cli_mod.build_parser().parse_args(["--image-max-pixels", str(HIGHRES_IMAGE_MAX_PIXELS), "--coarse-to-fine"])
-        self.assertEqual((args.image_max_pixels, args.coarse_to_fine), (HIGHRES_IMAGE_MAX_PIXELS, True))
+        args = cli_mod.build_parser().parse_args(
+            ["--image-max-pixels", str(HIGHRES_IMAGE_MAX_PIXELS), "--coarse-to-fine", "--max-forward-passes", "12"]
+        )
+        self.assertEqual((args.image_max_pixels, args.coarse_to_fine, args.max_forward_passes), (HIGHRES_IMAGE_MAX_PIXELS, True, 12))
 
         png_url = f"data:image/png;base64,{TINY_PNG_B64}"
-        with _running_safetensors_http_server(["--image-max-pixels", str(HIGHRES_IMAGE_MAX_PIXELS), "--coarse-to-fine"]) as (url, _, _):
+        with _running_safetensors_http_server(
+            ["--image-max-pixels", str(HIGHRES_IMAGE_MAX_PIXELS), "--coarse-to-fine", "--max-forward-passes", "12"]
+        ) as (url, _, _):
             health = json.loads(urlrequest.urlopen(f"{url}/health").read())
-            self.assertEqual((health["image_max_pixels"], health["coarse_to_fine"]["enabled"], health["coarse_to_fine"]["coarse_max_pixels"]), (HIGHRES_IMAGE_MAX_PIXELS, True, HIGHRES_IMAGE_MAX_PIXELS))
+            self.assertEqual(
+                (health["image_max_pixels"], health["coarse_to_fine"]["enabled"], health["coarse_to_fine"]["coarse_max_pixels"], health["max_forward_passes"]),
+                (HIGHRES_IMAGE_MAX_PIXELS, True, HIGHRES_IMAGE_MAX_PIXELS, 12),
+            )
 
             for body, hdrs, expected_type in (
                 ({"state": "Find.", "images": [png_url], "questions": {"o": {"type": "bbox", "image": 0, "instructions": "Find"}}, "coarse_to_fine": True}, {}, "bbox"),
