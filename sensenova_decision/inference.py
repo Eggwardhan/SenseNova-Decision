@@ -315,9 +315,7 @@ class Predictor:
 
         coarse_result = None
         if question is not None:
-            if not budget.consume(is_question_base=True):
-                cap = budget.limit if budget.limit is not None else budget._effective_limit
-                raise InputValidationError(f"Request exceeded max_forward_passes ({cap})")
+            budget.require_base()
             coarse_result = self._invoke_model(question, None, budget)
         img_proc = getattr(getattr(self.processor, "processor", None), "image_processor", None)
         stride = (
@@ -399,10 +397,7 @@ class Predictor:
             if eff_c2f.enabled:
                 encode_kwargs.update(
                     _bbox_contexts=bbox_contexts,
-                    _defer_bbox=(
-                        eff_c2f.viewport_mode == "scan"
-                        or eff_c2f.coarse_max_pixels != effective_base_px
-                    ),
+                    _defer_bbox=(eff_c2f.coarse_max_pixels != effective_base_px),
                 )
             encoded_questions = self._encode_checked(encode_payload, **encode_kwargs)
             budget = ForwardPassBudget(
@@ -414,9 +409,7 @@ class Predictor:
                 if bbox_contexts is not None and qid in bbox_contexts:
                     ans = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f, budget)
                 else:
-                    if not budget.consume(is_question_base=True):
-                        cap = budget.limit if budget.limit is not None else budget._effective_limit
-                        raise InputValidationError(f"Request exceeded max_forward_passes ({cap})")
+                    budget.require_base()
                     ans, _ = self._invoke_model(
                         question, encode_payload["questions"][qid].get("criteria"), budget
                     )

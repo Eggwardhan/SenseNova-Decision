@@ -204,7 +204,7 @@ curl -i -sS -H 'Content-Type: application/json' \
 默认情况下，SenseNova-Decision 保持 `image_max_pixels = 1638400`（`1.64M`）与单次前向推理，确保与既有调用和权重完全向后兼容。针对高分辨率屏幕、细密界面或超长页面，可按需开启以下两项能力：
 
 - **可配置高分辨率输入（`image_max_pixels` 最高支持 `3276800` / `3.28M`）**：支持通过权重目录 `config.json`、Python `load_model(..., image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)`、命令行 `--image-max-pixels 3276800` 或单次请求 JSON 字段 `"image_max_pixels": 3276800` 覆盖。注意 Structured JSON 资产仍受单边 `1568 px` 上限约束，4K / `3.28M` 输入请使用原生 `images` 格式。
-- **Coarse-to-Fine（`coarse_to_fine`）两阶段定位细化与自适应视口分块**：默认关闭，仅作用于单图 `bbox` / `box` 定位问题。第一阶段执行全图粗定位；当图像像素超过 `trigger_min_image_pixels` 且粗框面积较小或置信度偏低时，第二阶段裁剪不超过 `refine_max_pixels` 的原生分辨率窗口（零二次下采样）执行精定位，并通过置信度门控与精确逆映射还原至全图 `[0, 1]` 归一化坐标。长图自动路由至原生分辨率重叠视口分块（`viewport_mode="guided"` 或 `"scan"`）。
+- **Coarse-to-Fine（`coarse_to_fine`）全图优先单次定位细化**：默认关闭，仅作用于单图 `bbox` / `box` 定位问题。第一阶段执行全图粗定位；仅当目标在实际处理分辨率下偏小且能带余量完整包入不超过 `refine_max_pixels` 的原生分辨率裁剪窗口（零二次下采样）时，第二阶段执行单次精修，并通过内边触碰、退化框与置信度门控及精确逆映射还原至全图 `[0, 1]` 坐标（否则保留全图粗框）。
 
 ```python
 import json

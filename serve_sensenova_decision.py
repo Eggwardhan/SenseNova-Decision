@@ -1195,15 +1195,15 @@ def parse_args(argv=None):
     parser.add_argument(
         "--coarse-to-fine",
         action="store_true",
-        help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling by default",
+        help="Enable opt-in whole-image-first two-stage coarse-to-fine localization refinement by default",
     )
     parser.add_argument(
         "--max-forward-passes",
         type=int,
         default=None,
         help=(
-            "Optional hard cap on total forward passes per request across all questions, tiles and "
-            f"fallbacks (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
+            "Optional hard cap on total forward passes per request across all questions and refinement "
+            f"passes (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
         ),
     )
     parser.add_argument("--media-root", type=Path, help="Restrict server-side media paths to this directory")

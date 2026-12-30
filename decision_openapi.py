@@ -73,10 +73,6 @@ def schemas(
             "trigger_min_image_pixels": {"type": "integer", "minimum": 0, "default": 1638400},
             "crop_expand_ratio": {"type": "number", "minimum": 1, "default": 4.0},
             "min_crop_size": {"type": "integer", "minimum": 1, "default": 1024},
-            "viewport_mode": {"type": "string", "enum": ["off", "guided", "scan"], "default": "guided"},
-            "max_tiles": {"type": "integer", "minimum": 1, "maximum": 32, "default": 6},
-            "tile_overlap": {"type": "number", "minimum": 0, "exclusiveMaximum": 0.9, "default": 0.25},
-            "scan_overflow_policy": {"type": "string", "enum": ["top_contiguous", "uniform_native"], "default": "top_contiguous"},
         },
     }
     coarse_to_fine = {"oneOf": [{"type": "boolean"}, ref("CoarseToFineConfig")]}

@@ -15,7 +15,7 @@ from . import ContextLengthError, InputValidationError
 from .coarse_to_fine import validate_image_max_pixels
 from .hub import resolve_media
 from .structured import image_reference, is_structured, normalize_request, question_map
-from .media import _image, _source, prepare_images, prepare_video
+from .media import _source, prepare_images, prepare_video
 
 SYSTEM = (
     "You are a multimodal decision model. Use the shared text and images in State to evaluate "
@@ -334,7 +334,7 @@ class DecisionProcessor:
         return prompt, list(options)
 
     def encode_bbox_for_image(self, prompt: str, image, *, image_max_pixels: int | None = None) -> EncodedQuestion:
-        """Encode one pre-rendered bbox prompt against a single image, crop, or tile."""
+        """Encode one pre-rendered bbox prompt against a single image or refinement crop."""
         eff_px = validate_image_max_pixels(image_max_pixels, allow_none=True)
         features = prepare_images(
             self.processor.image_processor, [image], self.settings, self.head, self.max_ctx, image_max_pixels=eff_px

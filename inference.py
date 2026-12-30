@@ -254,7 +254,7 @@ def build_parser():
         "--coarse_to_fine",
         dest="coarse_to_fine",
         action="store_true",
-        help="Enable opt-in two-stage coarse-to-fine localization and adaptive viewport tiling",
+        help="Enable opt-in whole-image-first two-stage coarse-to-fine localization refinement",
     )
     parser.add_argument(
         "--max-forward-passes",
@@ -263,8 +263,8 @@ def build_parser():
         type=int,
         default=None,
         help=(
-            "Optional hard cap on total forward passes per request across all questions, tiles and "
-            f"fallbacks (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
+            "Optional hard cap on total forward passes per request across all questions and refinement "
+            f"passes (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
         ),
     )
     return parser
