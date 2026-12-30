@@ -419,27 +419,37 @@ def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], l
         if runner is not None and id(runner) not in related_runners:
             related_runners[id(runner)] = runner
 
-    def _deref(obj: Any, attr: str) -> Any:
-        ref = getattr(obj, attr, None)
-        if ref is None:
-            return None
-        return ref() if callable(ref) else ref
+    def _iter_deref(obj: Any, attr: str):
+        raw = getattr(obj, attr, None)
+        if raw is None:
+            return
+        if isinstance(raw, (list, tuple, set)):
+            for item in list(raw):
+                target = item() if isinstance(item, weakref.ReferenceType) else item
+                if target is not None:
+                    yield target
+            return
+        if isinstance(raw, weakref.WeakSet):
+            for item in list(raw):
+                if item is not None:
+                    yield item
+            return
+        target = raw() if isinstance(raw, weakref.ReferenceType) else (raw() if callable(raw) else raw)
+        if target is not None:
+            yield target
 
     modules = list(root_model.modules()) if hasattr(root_model, "modules") else [root_model]
     for mod in modules:
-        pred = _deref(mod, "_sensenova_predictor_ref")
-        if pred is not None and not getattr(pred, "_closed", False):
-            active_predictors[id(pred)] = pred
-            _add_root(getattr(pred, "model", None))
-            _add_runner(getattr(pred, "graph_runner", None))
-        prefill_owner = _deref(mod, "_sensenova_prefill_owner_ref")
-        if prefill_owner is not None:
+        for pred in _iter_deref(mod, "_sensenova_predictor_ref"):
+            if not getattr(pred, "_closed", False):
+                active_predictors[id(pred)] = pred
+                _add_root(getattr(pred, "model", None))
+                _add_runner(getattr(pred, "graph_runner", None))
+        for prefill_owner in _iter_deref(mod, "_sensenova_prefill_owner_ref"):
             _add_root(prefill_owner)
-        quant_owner = _deref(mod, "_sensenova_quant_owner_ref")
-        if quant_owner is not None:
+        for quant_owner in _iter_deref(mod, "_sensenova_quant_owner_ref"):
             _add_root(quant_owner)
-        runner = _deref(mod, "_sensenova_graph_runner_ref")
-        if runner is not None:
+        for runner in _iter_deref(mod, "_sensenova_graph_runner_ref"):
             _add_runner(runner)
 
     for obj in list(related_roots.values()):

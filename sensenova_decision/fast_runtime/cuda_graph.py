@@ -318,7 +318,7 @@ class BucketedCUDAGraphRunner:
     ) -> None:
         resolved_mode = resolve_cuda_graph_mode(mode, env=env)
         resolved_configured = (
-            resolve_cuda_graph_mode(configured_mode, env=env)
+            resolve_cuda_graph_mode(configured_mode, env={})
             if configured_mode is not None
             else resolved_mode
         )

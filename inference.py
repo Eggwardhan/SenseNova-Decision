@@ -41,7 +41,7 @@ class SenseNovaDecisionModel:
         processor_path=None,
         profile="raw",
         fast_kernels=True,
-        cuda_graph="lazy",
+        cuda_graph=None,
         configured_cuda_graph=None,
         quantization=DEFAULT_QUANTIZATION_MODE,
         configured_quantization=None,
@@ -65,7 +65,7 @@ class SenseNovaDecisionModel:
         if (
             profile == "raw"
             and fast_kernels is True
-            and cuda_graph == "lazy"
+            and cuda_graph is None
             and configured_cuda_graph is None
             and quantization == DEFAULT_QUANTIZATION_MODE
             and configured_quantization is None
@@ -119,7 +119,7 @@ def load_model(
     processor_path=None,
     profile="raw",
     fast_kernels=True,
-    cuda_graph="lazy",
+    cuda_graph=None,
     configured_cuda_graph=None,
     quantization=DEFAULT_QUANTIZATION_MODE,
     configured_quantization=None,

@@ -530,12 +530,14 @@ class SafetensorsWorker(Backend):
         resolved_profile = normalize_profile(getattr(args, "profile", "raw"), allow_none=False)
         assert resolved_profile is not None
         self.profile = resolved_profile
-        raw_graph_arg = getattr(args, "cuda_graph", "auto")
-        self.configured_cuda_graph = resolve_cuda_graph_mode(raw_graph_arg, env={})
-        self.cuda_graph = resolve_cuda_graph_mode(raw_graph_arg)
-        self._explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False)) or bool(
-            os.environ.get("SENSENOVA_CUDA_GRAPH", "").strip()
-        )
+        raw_graph_arg = getattr(args, "cuda_graph", None)
+        effective_raw_graph = "auto" if raw_graph_arg is None else raw_graph_arg
+        self.configured_cuda_graph = resolve_cuda_graph_mode(effective_raw_graph, env={})
+        self.cuda_graph = resolve_cuda_graph_mode(effective_raw_graph)
+        if hasattr(args, "_explicit_cuda_graph"):
+            self._cli_explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False))
+        else:
+            self._cli_explicit_cuda_graph = raw_graph_arg not in (None, "auto")
         raw_quant_arg = getattr(args, "quantization", DEFAULT_QUANTIZATION_MODE)
         self.configured_quantization = resolve_quantization_mode(raw_quant_arg, env={})
         self.quantization = resolve_quantization_mode(raw_quant_arg)
@@ -597,7 +599,7 @@ class SafetensorsWorker(Backend):
             dev_arg = f"{dev_arg}:{target_device.index}"
         cuda_graph_arg = (
             None
-            if (self.quantization != DEFAULT_QUANTIZATION_MODE and not self._explicit_cuda_graph)
+            if (self.quantization != DEFAULT_QUANTIZATION_MODE and not self._cli_explicit_cuda_graph)
             else self.cuda_graph
         )
         loaded = load_model_fn(
@@ -621,10 +623,14 @@ class SafetensorsWorker(Backend):
             snap = status_fn()
             with self._health_lock:
                 self._runtime_snapshot = dict(snap)
+            # Sync resolved CUDA Graph modes when quantization deferred graph selection
+            # (covers active quantization defaulting to "off", env-only SENSENOVA_CUDA_GRAPH
+            # overrides keeping configured_mode="off", and BF16 fallback preserving "auto").
             if cuda_graph_arg is None:
                 cg_snap = snap.get("cuda_graph")
-                if isinstance(cg_snap, dict) and cg_snap.get("mode"):
-                    self.cuda_graph = str(cg_snap["mode"])
+                if isinstance(cg_snap, dict):
+                    if cg_snap.get("mode"):
+                        self.cuda_graph = str(cg_snap["mode"])
                     if cg_snap.get("configured_mode"):
                         self.configured_cuda_graph = str(cg_snap["configured_mode"])
         return loaded

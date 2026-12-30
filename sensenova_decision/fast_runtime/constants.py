@@ -145,19 +145,52 @@ def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
         return
     modules = root.modules() if hasattr(root, "modules") else (root,)
     for mod in modules:
-        setattr(mod, attr_name, ref)
+        existing = getattr(mod, attr_name, None)
+        live_refs: list[weakref.ReferenceType[Any]] = []
+        already_present = False
+        if isinstance(existing, list):
+            for item in existing:
+                target = item() if isinstance(item, weakref.ReferenceType) else None
+                if target is None:
+                    continue
+                if target is owner:
+                    already_present = True
+                live_refs.append(item)
+        elif isinstance(existing, weakref.ReferenceType):
+            target = existing()
+            if target is not None:
+                if target is owner:
+                    already_present = True
+                live_refs.append(existing)
+        if not already_present:
+            live_refs.append(ref)
+        setattr(mod, attr_name, live_refs)
 
 
 def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
-    """Remove ``attr_name`` weak reference from ``root`` and descendants when pointing to ``owner``."""
+    """Remove ``owner`` weak reference from ``root`` and descendants, deleting ``attr_name`` when empty."""
     modules = root.modules() if hasattr(root, "modules") else (root,)
     for mod in modules:
-        ref = getattr(mod, attr_name, None)
-        if ref is None:
+        existing = getattr(mod, attr_name, None)
+        if existing is None:
             continue
-        target = ref() if callable(ref) else None
-        if target is None or target is owner:
-            try:
-                delattr(mod, attr_name)
-            except AttributeError:
-                pass
+        if isinstance(existing, list):
+            remaining: list[weakref.ReferenceType[Any]] = []
+            for item in existing:
+                target = item() if isinstance(item, weakref.ReferenceType) else None
+                if target is not None and target is not owner:
+                    remaining.append(item)
+            if remaining:
+                setattr(mod, attr_name, remaining)
+            else:
+                try:
+                    delattr(mod, attr_name)
+                except AttributeError:
+                    pass
+        else:
+            target = existing() if callable(existing) else existing
+            if target is None or target is owner:
+                try:
+                    delattr(mod, attr_name)
+                except AttributeError:
+                    pass

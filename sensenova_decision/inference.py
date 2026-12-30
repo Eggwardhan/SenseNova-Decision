@@ -215,7 +215,7 @@ class Predictor:
             self.cuda_graph_mode = requested_cuda_graph
             self.configured_cuda_graph_mode = (
                 "off"
-                if (quant_active and cuda_graph is None and configured_cuda_graph is None)
+                if (quant_active and cuda_graph is None)
                 else explicit_configured_graph
             )
         else:
@@ -226,6 +226,8 @@ class Predictor:
         self.readout_precision = describe_readout_precision(self.model)
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
+        prefill_was_installed = bool(getattr(self.model, "_fast_prefill_installed", False))
+        installed_prefill_here = False
         tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
 
         try:
@@ -236,6 +238,9 @@ class Predictor:
                 self.prefill_fusion = install_fast_prefill(
                     self.model,
                     fuse_ffn=not quant_active,
+                )
+                installed_prefill_here = (not prefill_was_installed) and bool(
+                    self.prefill_fusion.get("installed", False)
                 )
             elif self.fast_kernels:
                 reason = f"device_{self.device.type}"
@@ -268,7 +273,7 @@ class Predictor:
             if self.cuda_graph_mode == "auto" and not defer_warmup:
                 self.warmup_cuda_graphs()
         except BaseException:
-            if self.fast_kernels and self.device.type == "cuda":
+            if installed_prefill_here:
                 try:
                     uninstall_fast_prefill(self.model)
                 except Exception:
@@ -314,13 +319,15 @@ class Predictor:
             if getattr(self, "_fla_lease_id", None) is not None:
                 release_fla_lease(self._fla_lease_id)
                 self._fla_lease_id = None
-            if getattr(self, "graph_runner", None) is not None:
+            my_runner = getattr(self, "graph_runner", None)
+            if my_runner is not None:
                 if getattr(self, "model", None) is not None:
-                    clear_module_tree_owner(self.model, "_sensenova_graph_runner_ref", self.graph_runner)
-                self.graph_runner.close()
+                    clear_module_tree_owner(self.model, "_sensenova_graph_runner_ref", my_runner)
+                my_runner.close()
                 self.graph_runner = None
             if getattr(self, "model", None) is not None:
-                self.model._graph_runner = None
+                if my_runner is not None and getattr(self.model, "_graph_runner", None) is my_runner:
+                    self.model._graph_runner = None
                 clear_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
 
     @torch.inference_mode()
