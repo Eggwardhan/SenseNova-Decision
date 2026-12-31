@@ -310,7 +310,6 @@ class BucketedCUDAGraphRunner:
     def _assert_model_available_for_runner(
         qwen_model: Any,
         *,
-        resolved_mode: str,
         owner_predictor: Any,
     ) -> None:
         for pred in iter_module_tree_owners(qwen_model, "_sensenova_predictor_ref"):
@@ -320,17 +319,16 @@ class BucketedCUDAGraphRunner:
                 "Model or shared submodule is already owned by an active Predictor. "
                 "Close the active Predictor before attaching a standalone BucketedCUDAGraphRunner."
             )
-        if resolved_mode != "off":
-            runners = list(iter_module_tree_owners(qwen_model, "_sensenova_graph_runner_ref"))
-            direct = getattr(qwen_model, "_graph_runner", None)
-            if direct is not None:
-                runners.append(direct)
-            for runner in runners:
-                if is_graph_runner_reserved(runner):
-                    raise RuntimeError(
-                        "Model or shared submodule already has an unclosed BucketedCUDAGraphRunner. "
-                        "Close the existing graph runner before attaching another one."
-                    )
+        runners = list(iter_module_tree_owners(qwen_model, "_sensenova_graph_runner_ref"))
+        direct = getattr(qwen_model, "_graph_runner", None)
+        if direct is not None:
+            runners.append(direct)
+        for runner in runners:
+            if is_graph_runner_reserved(runner):
+                raise RuntimeError(
+                    "Model or shared submodule already has an unclosed BucketedCUDAGraphRunner. "
+                    "Close the existing graph runner before attaching another one."
+                )
 
     def __init__(
         self,
@@ -349,7 +347,6 @@ class BucketedCUDAGraphRunner:
         if qwen_model is not None:
             self._assert_model_available_for_runner(
                 qwen_model,
-                resolved_mode=resolved_mode,
                 owner_predictor=_owner_predictor,
             )
         resolved_configured = (
@@ -389,6 +386,26 @@ class BucketedCUDAGraphRunner:
             embed_mod = self.qwen_model.get_input_embeddings()
         return embed_mod
 
+    def _is_training_mode(self) -> bool:
+        return bool(
+            getattr(self.qwen_model, "training", False)
+            or getattr(self.language_model, "training", False)
+        )
+
+    def _sync_eligibility_if_drifted_locked(self) -> None:
+        is_training = self._is_training_mode()
+        embed_mod = self._resolve_embed_module()
+        device_or_dtype_changed = embed_mod is not None and (
+            embed_mod.weight.device != self.device or embed_mod.weight.dtype != self.dtype
+        )
+        training_changed = (self.stats.enabled and is_training) or (
+            not self.stats.enabled
+            and self.stats.disabled_reason == "training_mode"
+            and not is_training
+        )
+        if device_or_dtype_changed or training_changed:
+            self._configure_eligibility_locked(warn_expandable=False)
+
     def _configure_eligibility_locked(self, *, warn_expandable: bool = False) -> None:
         for slot in list(self._slots.values()):
             slot.close()
@@ -410,9 +427,7 @@ class BucketedCUDAGraphRunner:
             self.stats.disabled_reason = "torch_unavailable"
             return
 
-        if getattr(self.qwen_model, "training", False) or getattr(
-            self.language_model, "training", False
-        ):
+        if self._is_training_mode():
             self.stats.enabled = False
             self.stats.disabled_reason = "training_mode"
             return
@@ -559,6 +574,7 @@ class BucketedCUDAGraphRunner:
         with self._lock:
             if self._closed:
                 raise RuntimeError("BucketedCUDAGraphRunner is closed.")
+            self._sync_eligibility_if_drifted_locked()
             if not self.stats.enabled or torch is None:
                 return self.stats.to_dict()
             with torch.inference_mode():
@@ -633,18 +649,7 @@ class BucketedCUDAGraphRunner:
             if batch_size == 1 and seq_len > 0:
                 _ = build_bucket_mask_and_readout(seq_len, max(seq_len, 1), readout_positions)
 
-            embed_mod = self._resolve_embed_module()
-            if (
-                embed_mod is not None
-                and (embed_mod.weight.device != self.device or embed_mod.weight.dtype != self.dtype)
-            ) or (
-                self.stats.enabled
-                and (
-                    getattr(self.qwen_model, "training", False)
-                    or getattr(self.language_model, "training", False)
-                )
-            ):
-                self._configure_eligibility_locked(warn_expandable=False)
+            self._sync_eligibility_if_drifted_locked()
 
             if not self.stats.enabled:
                 return self._eager_readout(inputs, readout_positions)

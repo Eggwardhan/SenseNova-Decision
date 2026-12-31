@@ -20,11 +20,16 @@ import gc
 import time
 from typing import Any, Callable, Sequence
 
-from ..constants import DEFAULT_QUANTIZATION_MODE, resolve_quantization_mode, tag_module_tree_owner
+from ..constants import (
+    DEFAULT_QUANTIZATION_MODE,
+    clear_module_tree_owner,
+    resolve_quantization_mode,
+    tag_module_tree_owner,
+)
 from .fusion import (
     _cuda_device_context,
+    _fuse_decision_model_projections_with_rollback,
     assert_model_ready_for_quantization,
-    fuse_decision_model_projections,
 )
 from .policy import QuantizationPolicy, QuantizationReport, audit_protected_heads, is_quantizable_linear
 
@@ -1260,60 +1265,82 @@ def apply_quantization(
 
         t0 = time.perf_counter()
         fusion_dict: dict[str, int] = {}
-        if fuse_projections:
-            fusion_dict = fuse_decision_model_projections(model).to_dict()
-
+        rollback_fusion: Callable[[], None] | None = None
+        committed_originals: list[tuple[str, Any]] = []
         skipped_reasons: dict[str, int] = {}
         llm_count = 0
         vision_count = 0
         skipped_count = 0
 
-        candidates = [
-            (qual_name, mod)
-            for qual_name, mod in model.named_modules()
-            if isinstance(mod, nn.Linear)
-        ]
+        try:
+            if fuse_projections:
+                fusion_summary, rollback_fusion = _fuse_decision_model_projections_with_rollback(model)
+                fusion_dict = fusion_summary.to_dict()
 
-        staged_replacements: list[tuple[str, Any, str]] = []
-        with torch.no_grad():
-            for qual_name, mod in candidates:
-                eligible, domain, skip_reason = is_quantizable_linear(
-                    qual_name,
-                    in_features=mod.in_features,
-                    out_features=mod.out_features,
-                    has_bias=mod.bias is not None,
-                    policy=pol,
-                )
-                if not eligible:
-                    skipped_count += 1
-                    skipped_reasons[skip_reason] = skipped_reasons.get(skip_reason, 0) + 1
-                    continue
+            candidates = [
+                (qual_name, mod)
+                for qual_name, mod in model.named_modules()
+                if isinstance(mod, nn.Linear)
+            ]
 
-                leaf = qual_name.rsplit(".", 1)[-1].lower()
-                quant_mod = _build_quantized_linear(
-                    mod,
-                    active_mode=active_mode,
-                    domain=domain,
-                    leaf=leaf,
-                    vision_mode=pol.vision_mode,
-                    nvfp4_linear_cls=nvfp4_linear_cls,
-                )
-                staged_replacements.append((qual_name, quant_mod, domain))
+            staged_replacements: list[tuple[str, Any, Any, str]] = []
+            with torch.no_grad():
+                for qual_name, mod in candidates:
+                    eligible, domain, skip_reason = is_quantizable_linear(
+                        qual_name,
+                        in_features=mod.in_features,
+                        out_features=mod.out_features,
+                        has_bias=mod.bias is not None,
+                        policy=pol,
+                    )
+                    if not eligible:
+                        skipped_count += 1
+                        skipped_reasons[skip_reason] = skipped_reasons.get(skip_reason, 0) + 1
+                        continue
 
-            for qual_name, quant_mod, domain in staged_replacements:
-                _set_submodule(model, qual_name, quant_mod)
-                if domain == "vision":
-                    vision_count += 1
-                else:
-                    llm_count += 1
+                    leaf = qual_name.rsplit(".", 1)[-1].lower()
+                    quant_mod = _build_quantized_linear(
+                        mod,
+                        active_mode=active_mode,
+                        domain=domain,
+                        leaf=leaf,
+                        vision_mode=pol.vision_mode,
+                        nvfp4_linear_cls=nvfp4_linear_cls,
+                    )
+                    staged_replacements.append((qual_name, mod, quant_mod, domain))
 
-        head_audit = audit_protected_heads(model)
-        if not head_audit["passed"]:
-            raise RuntimeError(f"Protected head FP32 audit failed: {head_audit['violations']}")
+                for qual_name, orig_mod, quant_mod, domain in staged_replacements:
+                    _set_submodule(model, qual_name, quant_mod)
+                    committed_originals.append((qual_name, orig_mod))
+                    if domain == "vision":
+                        vision_count += 1
+                    else:
+                        llm_count += 1
 
-        setattr(model, "_quantization_active", True)
-        tag_module_tree_owner(model, "_sensenova_quant_owner_ref", model)
+            head_audit = audit_protected_heads(model)
+            if not head_audit["passed"]:
+                raise RuntimeError(f"Protected head FP32 audit failed: {head_audit['violations']}")
 
+            setattr(model, "_quantization_active", True)
+            tag_module_tree_owner(model, "_sensenova_quant_owner_ref", model)
+        except BaseException:
+            for qual_name, orig_mod in reversed(committed_originals):
+                try:
+                    _set_submodule(model, qual_name, orig_mod)
+                except Exception:
+                    pass
+            if rollback_fusion is not None:
+                rollback_fusion()
+            clear_module_tree_owner(model, "_sensenova_quant_owner_ref", model)
+            if hasattr(model, "_quantization_active") and rollback_fusion is None:
+                try:
+                    delattr(model, "_quantization_active")
+                except (AttributeError, TypeError):
+                    pass
+            raise
+
+        rollback_fusion = None
+        del committed_originals
         del candidates
         del staged_replacements
         gc.collect()

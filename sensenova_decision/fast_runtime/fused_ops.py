@@ -167,6 +167,8 @@ def _fused_decoder_rmsnorm_forward(self_norm: Any, x: Any) -> Any:
         _qwen35_rmsnorm_1pw_kernel is not None
         and triton is not None
         and torch is not None
+        and not getattr(self_norm, "training", False)
+        and not torch.is_grad_enabled()
         and x.is_cuda
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -197,6 +199,8 @@ def _fused_decoder_rmsnorm_forward(self_norm: Any, x: Any) -> Any:
 
 
 def _packed_swiglu_ffn_forward(self_mlp: Any, x: Any) -> Any:
+    if getattr(self_mlp, "training", False) or (torch is not None and torch.is_grad_enabled()):
+        return self_mlp._sensenova_orig_mlp_forward(x)
     allow_cpu = bool(getattr(self_mlp, "_sensenova_allow_cpu_pack", False))
     x_is_cuda = bool(getattr(x, "is_cuda", False))
     if not _packed_views_in_sync(self_mlp):
@@ -393,7 +397,11 @@ def install_fast_prefill(
         action="install",
         extra_nodes=layers,
     )
-    if getattr(root_model, "training", False):
+    if (
+        getattr(root_model, "training", False)
+        or getattr(text_model, "training", False)
+        or any(getattr(layer, "training", False) for layer in layers)
+    ):
         return _uninstalled_prefill_result("training_mode")
 
     if text_model is None:

@@ -17,11 +17,12 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import threading
 import types
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 import weakref
 
 from ..constants import (
     MAX_FUSED_SWIGLU_TOKENS,
+    clear_module_tree_owner,
     is_graph_runner_active_or_captured,
     is_graph_runner_reserved,
     iter_module_tree,
@@ -511,6 +512,195 @@ def assert_model_ready_for_quantization(
         )
 
 
+def _fuse_decision_model_projections_with_rollback(
+    root_model: Any,
+    *,
+    fuse_mlp: bool = True,
+    fuse_qkv: bool = True,
+    fuse_gdn: bool = True,
+) -> tuple[FusionSummary, Callable[[], None]]:
+    """Fuse projections in-place and return ``(summary, rollback_fn)`` for atomic callers."""
+    if torch is None or nn is None:
+        return FusionSummary(), (lambda: None)
+
+    layers = _resolve_decoder_layers(root_model)
+    assert_model_ready_for_quantization(root_model, extra_nodes=layers)
+
+    summary = FusionSummary()
+    rollback_actions: list[Callable[[], None]] = []
+
+    def _rollback() -> None:
+        while rollback_actions:
+            action = rollback_actions.pop()
+            try:
+                action()
+            except Exception:
+                pass
+
+    try:
+        with torch.no_grad():
+            for layer in layers:
+                if fuse_mlp:
+                    mlp = getattr(layer, "mlp", None)
+                    if (
+                        mlp is not None
+                        and not hasattr(mlp, "gate_up_proj")
+                        and not hasattr(mlp, "packed_gate_up")
+                    ):
+                        g = getattr(mlp, "gate_proj", None)
+                        u = getattr(mlp, "up_proj", None)
+                        if (
+                            g is not None
+                            and u is not None
+                            and _can_fuse_linears((g, u))
+                            and g.out_features == u.out_features
+                        ):
+                            inter = g.out_features
+                            with _cuda_device_context(g.weight.device):
+                                fused = nn.Linear(
+                                    g.in_features,
+                                    2 * inter,
+                                    bias=False,
+                                    device=g.weight.device,
+                                    dtype=g.weight.dtype,
+                                )
+                                fused.weight.data.copy_(torch.cat((g.weight.data, u.weight.data), dim=0))
+                            orig_forward = mlp.forward
+
+                            def _undo_mlp(
+                                _mlp=mlp,
+                                _g=g,
+                                _u=u,
+                                _orig_fwd=orig_forward,
+                            ) -> None:
+                                _mlp.gate_proj = _g
+                                _mlp.up_proj = _u
+                                _mlp.forward = _orig_fwd
+                                for attr in (
+                                    "gate_up_proj",
+                                    "_fused_intermediate_size",
+                                    "_orig_unfused_mlp_forward",
+                                ):
+                                    if hasattr(_mlp, attr):
+                                        delattr(_mlp, attr)
+
+                            mlp.gate_up_proj = fused
+                            mlp._fused_intermediate_size = inter
+                            del mlp.gate_proj
+                            del mlp.up_proj
+                            mlp._orig_unfused_mlp_forward = orig_forward
+                            mlp.forward = types.MethodType(_fused_mlp_forward, mlp)
+                            rollback_actions.append(_undo_mlp)
+                            summary.mlp_fused += 1
+
+                if fuse_qkv:
+                    sa = getattr(layer, "self_attn", None)
+                    if sa is not None and not hasattr(sa, "qkv_proj"):
+                        qp = getattr(sa, "q_proj", None)
+                        kp = getattr(sa, "k_proj", None)
+                        vp = getattr(sa, "v_proj", None)
+                        if qp is not None and kp is not None and vp is not None and _can_fuse_linears((qp, kp, vp)):
+                            q_out, k_out, v_out = qp.out_features, kp.out_features, vp.out_features
+                            with _cuda_device_context(qp.weight.device):
+                                fused = nn.Linear(
+                                    qp.in_features,
+                                    q_out + k_out + v_out,
+                                    bias=False,
+                                    device=qp.weight.device,
+                                    dtype=qp.weight.dtype,
+                                )
+                                fused.weight.data.copy_(
+                                    torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0)
+                                )
+
+                            def _undo_qkv(_sa=sa, _qp=qp, _kp=kp, _vp=vp) -> None:
+                                clear_fusion_caches(_sa)
+                                _sa.q_proj = _qp
+                                _sa.k_proj = _kp
+                                _sa.v_proj = _vp
+                                if hasattr(_sa, "qkv_proj"):
+                                    delattr(_sa, "qkv_proj")
+
+                            sa.qkv_proj = fused
+                            _install_split_slices(
+                                sa,
+                                "qkv_proj",
+                                (("q_proj", q_out, 0), ("k_proj", k_out, 1), ("v_proj", v_out, 2)),
+                                in_features=qp.in_features,
+                            )
+                            rollback_actions.append(_undo_qkv)
+                            summary.full_attn_qkv_fused += 1
+
+                if fuse_gdn:
+                    la = getattr(layer, "linear_attn", None)
+                    if la is not None and not hasattr(la, "in_proj_qkvz"):
+                        pqkv = getattr(la, "in_proj_qkv", None)
+                        pz = getattr(la, "in_proj_z", None)
+                        if pqkv is not None and pz is not None and _can_fuse_linears((pqkv, pz)):
+                            qkv_out, z_out = pqkv.out_features, pz.out_features
+                            with _cuda_device_context(pqkv.weight.device):
+                                fused = nn.Linear(
+                                    pqkv.in_features,
+                                    qkv_out + z_out,
+                                    bias=False,
+                                    device=pqkv.weight.device,
+                                    dtype=pqkv.weight.dtype,
+                                )
+                                fused.weight.data.copy_(torch.cat((pqkv.weight.data, pz.weight.data), dim=0))
+
+                            def _undo_gdn(_la=la, _pqkv=pqkv, _pz=pz) -> None:
+                                clear_fusion_caches(_la)
+                                _la.in_proj_qkv = _pqkv
+                                _la.in_proj_z = _pz
+                                if hasattr(_la, "in_proj_qkvz"):
+                                    delattr(_la, "in_proj_qkvz")
+
+                            la.in_proj_qkvz = fused
+                            _install_split_slices(
+                                la,
+                                "in_proj_qkvz",
+                                (("in_proj_qkv", qkv_out, 0), ("in_proj_z", z_out, 1)),
+                                in_features=pqkv.in_features,
+                            )
+                            rollback_actions.append(_undo_gdn)
+                            summary.gdn_qkvz_fused += 1
+
+        if summary.total_launches_saved > 0:
+            had_quant_attr = hasattr(root_model, "_quantization_active")
+            prev_quant_val = getattr(root_model, "_quantization_active", None)
+
+            def _undo_tags(
+                _root=root_model,
+                _layers=layers,
+                _had=had_quant_attr,
+                _prev=prev_quant_val,
+            ) -> None:
+                clear_module_tree_owner(_root, "_sensenova_quant_owner_ref", _root)
+                if _layers:
+                    clear_module_tree_owner(_layers, "_sensenova_quant_owner_ref", _root)
+                try:
+                    if _had:
+                        setattr(_root, "_quantization_active", _prev)
+                    elif hasattr(_root, "_quantization_active"):
+                        delattr(_root, "_quantization_active")
+                except (AttributeError, TypeError):
+                    pass
+
+            try:
+                setattr(root_model, "_quantization_active", True)
+            except (AttributeError, TypeError):
+                pass
+            tag_module_tree_owner(root_model, "_sensenova_quant_owner_ref", root_model)
+            if layers:
+                tag_module_tree_owner(layers, "_sensenova_quant_owner_ref", root_model)
+            rollback_actions.append(_undo_tags)
+    except BaseException:
+        _rollback()
+        raise
+
+    return summary, _rollback
+
+
 def fuse_decision_model_projections(
     root_model: Any,
     *,
@@ -519,109 +709,10 @@ def fuse_decision_model_projections(
     fuse_gdn: bool = True,
 ) -> FusionSummary:
     """Fuse MLP Gate+Up, Full-Attn QKV, and GDN QKV+Z projections in-place prior to quantization."""
-    if torch is None or nn is None:
-        return FusionSummary()
-
-    layers = _resolve_decoder_layers(root_model)
-    assert_model_ready_for_quantization(root_model, extra_nodes=layers)
-
-    summary = FusionSummary()
-
-    with torch.no_grad():
-        for layer in layers:
-            if fuse_mlp:
-                mlp = getattr(layer, "mlp", None)
-                if (
-                    mlp is not None
-                    and not hasattr(mlp, "gate_up_proj")
-                    and not hasattr(mlp, "packed_gate_up")
-                ):
-                    g = getattr(mlp, "gate_proj", None)
-                    u = getattr(mlp, "up_proj", None)
-                    if (
-                        g is not None
-                        and u is not None
-                        and _can_fuse_linears((g, u))
-                        and g.out_features == u.out_features
-                    ):
-                        inter = g.out_features
-                        with _cuda_device_context(g.weight.device):
-                            fused = nn.Linear(
-                                g.in_features,
-                                2 * inter,
-                                bias=False,
-                                device=g.weight.device,
-                                dtype=g.weight.dtype,
-                            )
-                            fused.weight.data.copy_(torch.cat((g.weight.data, u.weight.data), dim=0))
-                        mlp.gate_up_proj = fused
-                        mlp._fused_intermediate_size = inter
-                        del mlp.gate_proj
-                        del mlp.up_proj
-                        mlp._orig_unfused_mlp_forward = mlp.forward
-                        mlp.forward = types.MethodType(_fused_mlp_forward, mlp)
-                        summary.mlp_fused += 1
-
-            if fuse_qkv:
-                sa = getattr(layer, "self_attn", None)
-                if sa is not None and not hasattr(sa, "qkv_proj"):
-                    qp = getattr(sa, "q_proj", None)
-                    kp = getattr(sa, "k_proj", None)
-                    vp = getattr(sa, "v_proj", None)
-                    if qp is not None and kp is not None and vp is not None and _can_fuse_linears((qp, kp, vp)):
-                        q_out, k_out, v_out = qp.out_features, kp.out_features, vp.out_features
-                        with _cuda_device_context(qp.weight.device):
-                            fused = nn.Linear(
-                                qp.in_features,
-                                q_out + k_out + v_out,
-                                bias=False,
-                                device=qp.weight.device,
-                                dtype=qp.weight.dtype,
-                            )
-                            fused.weight.data.copy_(
-                                torch.cat((qp.weight.data, kp.weight.data, vp.weight.data), dim=0)
-                            )
-                        sa.qkv_proj = fused
-                        _install_split_slices(
-                            sa,
-                            "qkv_proj",
-                            (("q_proj", q_out, 0), ("k_proj", k_out, 1), ("v_proj", v_out, 2)),
-                            in_features=qp.in_features,
-                        )
-                        summary.full_attn_qkv_fused += 1
-
-            if fuse_gdn:
-                la = getattr(layer, "linear_attn", None)
-                if la is not None and not hasattr(la, "in_proj_qkvz"):
-                    pqkv = getattr(la, "in_proj_qkv", None)
-                    pz = getattr(la, "in_proj_z", None)
-                    if pqkv is not None and pz is not None and _can_fuse_linears((pqkv, pz)):
-                        qkv_out, z_out = pqkv.out_features, pz.out_features
-                        with _cuda_device_context(pqkv.weight.device):
-                            fused = nn.Linear(
-                                pqkv.in_features,
-                                qkv_out + z_out,
-                                bias=False,
-                                device=pqkv.weight.device,
-                                dtype=pqkv.weight.dtype,
-                            )
-                            fused.weight.data.copy_(torch.cat((pqkv.weight.data, pz.weight.data), dim=0))
-                        la.in_proj_qkvz = fused
-                        _install_split_slices(
-                            la,
-                            "in_proj_qkvz",
-                            (("in_proj_qkv", qkv_out, 0), ("in_proj_z", z_out, 1)),
-                            in_features=pqkv.in_features,
-                        )
-                        summary.gdn_qkvz_fused += 1
-
-    if summary.total_launches_saved > 0:
-        try:
-            setattr(root_model, "_quantization_active", True)
-        except (AttributeError, TypeError):
-            pass
-        tag_module_tree_owner(root_model, "_sensenova_quant_owner_ref", root_model)
-        if layers:
-            tag_module_tree_owner(layers, "_sensenova_quant_owner_ref", root_model)
-
+    summary, _ = _fuse_decision_model_projections_with_rollback(
+        root_model,
+        fuse_mlp=fuse_mlp,
+        fuse_qkv=fuse_qkv,
+        fuse_gdn=fuse_gdn,
+    )
     return summary

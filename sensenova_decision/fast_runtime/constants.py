@@ -202,8 +202,13 @@ def materialize_layers(layers: Any) -> list[Any]:
         )
     if isinstance(layers, (str, bytes, bytearray, memoryview)):
         return []
+    if hasattr(layers, "modules") and callable(getattr(layers, "values", None)):
+        return list(layers.values())
     if isinstance(layers, Mapping):
-        return list(layers)
+        vals = list(layers.values())
+        if any(_is_traversable_node(v) for v in vals):
+            return [v for v in vals if v is not None]
+        return [k for k in layers.keys() if _is_traversable_node(k)]
     if hasattr(layers, "__iter__") and not _is_tensor_or_array(layers):
         return list(layers)
     return []
@@ -351,32 +356,58 @@ def is_graph_runner_reserved(runner: Any) -> bool:
 def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
     """Attach a weak reference to ``owner`` across ``root`` and all reachable submodules."""
     try:
-        ref = weakref.ref(owner)
+        ref: Any = weakref.ref(owner)
     except TypeError:
         return
     for mod in iter_module_tree(root):
         existing = getattr(mod, attr_name, None)
-        live_refs: list[weakref.ReferenceType[Any]] = []
+        if existing is None:
+            raw_items: list[Any] = []
+        elif isinstance(existing, (list, tuple, set)):
+            raw_items = list(existing)
+        elif isinstance(existing, weakref.WeakSet):
+            raw_items = list(existing)
+        else:
+            raw_items = [existing]
+
+        live_refs: list[Any] = []
+        seen_ids: set[int] = set()
         already_present = False
-        if isinstance(existing, list):
-            for item in existing:
-                target = item() if isinstance(item, weakref.ReferenceType) else None
+        for item in raw_items:
+            if isinstance(item, weakref.ReferenceType):
+                target = item()
                 if target is None:
                     continue
-                if target is owner:
-                    already_present = True
-                live_refs.append(item)
-        elif isinstance(existing, weakref.ReferenceType):
-            target = existing()
-            if target is not None:
-                if target is owner:
-                    already_present = True
-                live_refs.append(existing)
+                entry: Any = item
+            else:
+                target = item
+                if target is None:
+                    continue
+                try:
+                    entry = weakref.ref(target)
+                except TypeError:
+                    entry = target
+            tid = id(target)
+            if tid in seen_ids:
+                continue
+            seen_ids.add(tid)
+            if target is owner:
+                already_present = True
+            live_refs.append(entry)
+
         if not already_present:
             live_refs.append(ref)
         try:
             setattr(mod, attr_name, live_refs)
-        except (AttributeError, TypeError):
+        except TypeError:
+            modules_dict = getattr(mod, "_modules", None)
+            if isinstance(modules_dict, dict) and attr_name in modules_dict:
+                modules_dict.pop(attr_name, None)
+                try:
+                    setattr(mod, attr_name, live_refs)
+                except (AttributeError, TypeError):
+                    continue
+        except AttributeError:
             continue
 
 

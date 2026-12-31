@@ -1263,6 +1263,7 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
             },
         )()
         with (
+            torch.no_grad(),
             patch("torch.cuda.device", side_effect=_FakeCudaDeviceCtx),
             patch("torch.empty_like", side_effect=_fake_empty_like),
             patch("torch.empty", side_effect=_fake_fused_empty),
@@ -2888,6 +2889,251 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
             self.assertIsNone(runner_life.stats.disabled_reason)
         finally:
             runner_life.close()
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_r7_mapping_layers_training_recovery_autograd_strong_tag_and_full_rollback(self):
+        from collections import OrderedDict
+        from types import SimpleNamespace
+        from sensenova_decision.fast_runtime.constants import (
+            clear_module_tree_owner,
+            iter_module_tree_owners,
+            materialize_layers,
+            tag_module_tree_owner,
+        )
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.fused_ops import (
+            install_fast_prefill,
+            sync_fast_prefill,
+            uninstall_fast_prefill,
+        )
+        from sensenova_decision.fast_runtime.quantization import nvfp4 as nv_mod
+        from sensenova_decision.fast_runtime.quantization.fusion import (
+            _has_existing_quantization_or_fusion,
+            assert_model_ready_for_quantization,
+            fuse_decision_model_projections,
+        )
+
+        # 1. Mapping (dict / OrderedDict) and nn.ModuleDict .layers work across prefill & fusion
+        for kind in ("dict", "ordered_dict", "module_dict"):
+            with self.subTest(layers_kind=kind):
+                m_map = _build_aligned_decision_model(layer_types=("full_attention",))
+                m_map.eval()
+                l0 = m_map.model.language_model.layers[0]
+                if kind == "dict":
+                    container = SimpleNamespace(layers={"0": l0})
+                elif kind == "ordered_dict":
+                    container = SimpleNamespace(layers=OrderedDict([("0", l0)]))
+                else:
+                    container = SimpleNamespace(layers=nn.ModuleDict({"0": l0}))
+
+                self.assertEqual(materialize_layers(container.layers), [l0])
+                info = install_fast_prefill(container, allow_cpu_for_testing=True)
+                self.assertTrue(info["installed"])
+                self.assertEqual(info["ffn_layers"], 1)
+                self.assertEqual(info["norm_modules"], 2)
+                self.assertTrue(hasattr(l0.mlp, "packed_gate_up"))
+
+                # Detach gate_proj storage and verify sync_fast_prefill resyncs the real layer module
+                l0.mlp.gate_proj.weight.data = l0.mlp.gate_proj.weight.detach().clone()
+                sync_res = sync_fast_prefill(container)
+                self.assertEqual(sync_res["resynced"], 1)
+
+                un_res = uninstall_fast_prefill(container)
+                self.assertEqual(un_res["ffn_restored"], 1)
+                self.assertEqual(un_res["norm_restored"], 2)
+                self.assertFalse(hasattr(l0.mlp, "packed_gate_up"))
+
+                f_sum = fuse_decision_model_projections(container)
+                self.assertEqual(f_sum.mlp_fused, 1)
+                self.assertEqual(f_sum.full_attn_qkv_fused, 1)
+                self.assertTrue(_has_existing_quantization_or_fusion(container))
+
+        # Set-like {layer: 1} still materializes the layer module and blocks when owned
+        m_owned = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_owned.eval()
+        r_own = BucketedCUDAGraphRunner(
+            m_owned.model, mode="lazy", buckets=(16, 32), allow_cpu_simulation=True
+        )
+        try:
+            shared_l = m_owned.model.language_model.layers[0]
+            set_like = SimpleNamespace(layers={shared_l: 1})
+            self.assertEqual(materialize_layers(set_like.layers), [shared_l])
+            with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                fuse_decision_model_projections(set_like)
+            # Standalone mode="off" runner is also blocked when a reserved runner owns the tree
+            with self.assertRaisesRegex(RuntimeError, "unclosed BucketedCUDAGraphRunner"):
+                BucketedCUDAGraphRunner(m_owned.model, mode="off", buckets=(16, 32))
+        finally:
+            r_own.close()
+
+        # 2. Standalone BucketedCUDAGraphRunner recovers from training_mode on .eval() + warmup()/forward()
+        m_tr = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_tr.train(True)
+        r_tr = BucketedCUDAGraphRunner(
+            m_tr.model, mode="auto", buckets=(16, 32), allow_cpu_simulation=True
+        )
+        try:
+            self.assertFalse(r_tr.stats.enabled)
+            self.assertEqual(r_tr.stats.disabled_reason, "training_mode")
+            m_tr.model.eval()  # directly toggle inner qwen_model without DecisionModel.train()
+            warm_stats = r_tr.warmup((16,))
+            self.assertTrue(warm_stats["enabled"])
+            self.assertIn(16, warm_stats["captured_buckets"])
+
+            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            with torch.inference_mode():
+                _ = r_tr.forward_readout({"input_ids": ids, "attention_mask": torch.ones_like(ids)}, None)
+            hits_1 = r_tr.stats.graph_hits
+            self.assertGreater(hits_1, 0)
+
+            # Toggle inner qwen_model to train(True) -> forward disables -> eval() -> forward re-enables!
+            m_tr.model.train(True)
+            with torch.inference_mode():
+                _ = r_tr.forward_readout({"input_ids": ids, "attention_mask": torch.ones_like(ids)}, None)
+            self.assertFalse(r_tr.stats.enabled)
+            self.assertEqual(r_tr.stats.disabled_reason, "training_mode")
+
+            m_tr.model.eval()
+            with torch.inference_mode():
+                _ = r_tr.forward_readout({"input_ids": ids, "attention_mask": torch.ones_like(ids)}, None)
+            self.assertTrue(r_tr.stats.enabled)
+            self.assertIsNone(r_tr.stats.disabled_reason)
+            self.assertGreater(r_tr.stats.graph_hits, hits_1)
+        finally:
+            r_tr.close()
+
+        # 3. fast_prefill preserves autograd in train(True), refreshes eval weights, and checks inner training
+        m_pf = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_pf.eval()
+        # Inner text_model.training=True on a wrapper blocks install_fast_prefill
+        m_pf.model.language_model.train(True)
+        res_tr = install_fast_prefill(SimpleNamespace(model=m_pf.model), allow_cpu_for_testing=True)
+        self.assertFalse(res_tr["installed"])
+        self.assertEqual(res_tr["reason"], "training_mode")
+        m_pf.eval()
+
+        pf_info = install_fast_prefill(m_pf, allow_cpu_for_testing=True)
+        self.assertTrue(pf_info["installed"])
+        layer0 = m_pf.model.language_model.layers[0]
+        mlp0 = layer0.mlp
+
+        m_pf.train(True)
+        opt = torch.optim.SGD(m_pf.parameters(), lr=0.1)
+        opt.zero_grad()
+        x_in = torch.randn(1, 3, mlp0.gate_proj.in_features, requires_grad=True)
+        norm_out = layer0.input_layernorm(x_in)
+        mlp_out = mlp0(norm_out)
+        loss = mlp_out.pow(2).mean()
+        loss.backward()
+        self.assertIsNotNone(mlp0.gate_proj.weight.grad)
+        self.assertIsNotNone(mlp0.up_proj.weight.grad)
+        self.assertIsNotNone(mlp0.down_proj.weight.grad)
+        self.assertIsNotNone(layer0.input_layernorm.weight.grad)
+        self.assertGreater(float(mlp0.gate_proj.weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(mlp0.up_proj.weight.grad.abs().sum()), 0.0)
+        opt.step()
+
+        # Also test out-of-place parameter storage replacement before switching back to .eval()
+        with torch.no_grad():
+            mlp0.up_proj.weight.data = (mlp0.up_proj.weight.detach() + 0.05).clone()
+
+        m_pf.eval()
+        with torch.no_grad():
+            eval_x = torch.randn(1, 3, mlp0.gate_proj.in_features)
+            fast_eval_out = mlp0(eval_x)
+            ref_eval_out = mlp0._sensenova_orig_mlp_forward(eval_x)
+        self.assertTrue(torch.allclose(fast_eval_out, ref_eval_out, atol=1e-5))
+        uninstall_fast_prefill(m_pf)
+
+        # 4. tag_module_tree_owner preserves pre-existing direct strong nn.Module owner refs
+        fwd_called = [False]
+
+        class _StrictOwner(nn.Module):
+            def forward(self, x):
+                fwd_called[0] = True
+                return x
+
+        strong_owner = _StrictOwner()
+        second_owner = _StrictOwner()
+        target_leaf = m_pf.model.language_model.layers[0].self_attn
+        target_leaf._test_strong_tag = strong_owner
+        tag_module_tree_owner(target_leaf, "_test_strong_tag", second_owner)
+        owners = iter_module_tree_owners(target_leaf, "_test_strong_tag", recurse=False)
+        self.assertEqual(len(owners), 2)
+        self.assertIn(strong_owner, owners)
+        self.assertIn(second_owner, owners)
+        self.assertFalse(fwd_called[0])
+        clear_module_tree_owner(target_leaf, "_test_strong_tag", strong_owner)
+        clear_module_tree_owner(target_leaf, "_test_strong_tag", second_owner)
+        self.assertFalse(hasattr(target_leaf, "_test_strong_tag"))
+
+        # 5. apply_quantization(..., fuse_projections=True) rolls back fusion + tags cleanly on failure
+        fake_fp8_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": [8, 9],
+            "triton_available": True,
+            "fp4_dtype_available": False,
+            "fp8_dtype_available": True,
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {"fp8": "ok:mock"},
+        }
+        m_atom = _build_aligned_decision_model(layer_types=("full_attention", "linear_attention"))
+        m_atom.eval()
+        orig_mod_ids = {name: id(m) for name, m in m_atom.named_modules()}
+        orig_build = nv_mod._build_quantized_linear
+        calls = [0]
+
+        def _fail_on_third(*args, **kwargs):
+            calls[0] += 1
+            if calls[0] == 3:
+                raise RuntimeError("simulated mid-staging OOM")
+            return orig_build(*args, **kwargs)
+
+        with (
+            patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps),
+            patch.object(nv_mod, "_build_quantized_linear", side_effect=_fail_on_third),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated mid-staging OOM"):
+                apply_quantization(m_atom, mode="fp8", device="cpu", fuse_projections=True)
+
+        # Exact module graph, original projections, and clean readiness are restored
+        self.assertEqual({name: id(m) for name, m in m_atom.named_modules()}, orig_mod_ids)
+        self.assertFalse(getattr(m_atom, "_quantization_active", False))
+        self.assertEqual(iter_module_tree_owners(m_atom, "_sensenova_quant_owner_ref"), [])
+        self.assertTrue(hasattr(m_atom.model.language_model.layers[0].mlp, "gate_proj"))
+        self.assertFalse(hasattr(m_atom.model.language_model.layers[0].mlp, "gate_up_proj"))
+        self.assertTrue(hasattr(m_atom.model.language_model.layers[0].self_attn, "q_proj"))
+        self.assertFalse(hasattr(m_atom.model.language_model.layers[0].self_attn, "qkv_proj"))
+        self.assertTrue(hasattr(m_atom.model.language_model.layers[1].linear_attn, "in_proj_qkv"))
+        self.assertFalse(hasattr(m_atom.model.language_model.layers[1].linear_attn, "in_proj_qkvz"))
+        assert_model_ready_for_quantization(m_atom)
+
+        # Post-swap audit failure also rolls back committed linears + fusion cleanly
+        audit_calls = [0]
+        orig_audit = nv_mod.audit_protected_heads
+
+        def _fail_post_audit(model_arg):
+            audit_calls[0] += 1
+            if audit_calls[0] == 2:
+                return {"passed": False, "violations": ["simulated_post_audit_fail"], "heads": {}}
+            return orig_audit(model_arg)
+
+        with (
+            patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps),
+            patch.object(nv_mod, "audit_protected_heads", side_effect=_fail_post_audit),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated_post_audit_fail"):
+                apply_quantization(m_atom, mode="fp8", device="cpu", fuse_projections=True)
+        self.assertEqual({name: id(m) for name, m in m_atom.named_modules()}, orig_mod_ids)
+        self.assertFalse(getattr(m_atom, "_quantization_active", False))
+
+        # Immediate retry with fuse_projections=True succeeds cleanly after rollback!
+        with patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps):
+            rep_retry = apply_quantization(m_atom, mode="fp8", device="cpu", fuse_projections=True)
+        self.assertTrue(rep_retry.enabled)
+        self.assertGreater(rep_retry.quantized_llm_layers, 0)
 
 
 if __name__ == "__main__":

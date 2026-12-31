@@ -702,7 +702,8 @@ class PyTorchRuntimeAndGraphTests(unittest.TestCase):
             allow_cpu_simulation=True,
             graph_factory=SimGraph,
         )
-        eager_runner = BucketedCUDAGraphRunner(model.model, mode="off", buckets=(8, 16, 32))
+        eager_model = _build_small_decision_model()
+        eager_runner = BucketedCUDAGraphRunner(eager_model.model, mode="off", buckets=(8, 16, 32))
 
         for seq_len, positions in [(5, None), (12, [1, 4, 7, 10]), (7, None), (40, None)]:
             ids = torch.randint(1, 50, (1, seq_len))
