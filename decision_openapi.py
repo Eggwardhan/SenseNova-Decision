@@ -66,7 +66,15 @@ def schemas(
         "type": "object",
         "additionalProperties": False,
         "properties": {
-            "enabled": {"type": "boolean", "description": "Defaults to true in request objects and false at startup."},
+            "enabled": {
+                "type": "boolean",
+                "default": True,
+                "description": (
+                    "Defaults to true when a coarse_to_fine config object is provided "
+                    "(pass false to disable); requests omitting coarse_to_fine inherit "
+                    "the server default (disabled unless --coarse-to-fine is set)."
+                ),
+            },
             "coarse_max_pixels": px_budget,
             "refine_max_pixels": px_budget,
             "trigger_area_ratio": {**probability, "default": 0.15},
@@ -296,7 +304,17 @@ def schemas(
             "fp32_heads": mapping(text),
             "readout_precision": mapping(precision_entry),
             "image_max_pixels": px_budget,
-            "coarse_to_fine": ref("CoarseToFineConfig"),
+            "coarse_to_fine": {
+                **c2f_config,
+                "required": list(c2f_config["properties"]),
+                "properties": {
+                    **c2f_config["properties"],
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Whether coarse-to-fine refinement is enabled by default on this server.",
+                    },
+                },
+            },
             "max_forward_passes": {"type": ["integer", "null"], "minimum": 1, "default": None},
         },
     }

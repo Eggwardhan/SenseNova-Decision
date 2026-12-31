@@ -119,10 +119,55 @@ class CoarseToFineCoreTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(InputValidationError):
                 c2f.validate_image_max_pixels(bad)
 
-        self.assertFalse(CoarseToFineConfig().enabled)
+        self.assertTrue(CoarseToFineConfig().enabled)
+        self.assertTrue(CoarseToFineConfig(crop_expand_ratio=3.0).enabled)
+        self.assertFalse(CoarseToFineConfig(enabled=False, crop_expand_ratio=3.0).enabled)
+        base_off = CoarseToFineConfig(enabled=False, coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
+        base_on = CoarseToFineConfig(enabled=True, coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
+        for base in (None, base_off, base_on):
+            for raw, exp_en in (
+                (None, False), (False, False), (True, True), ({}, True),
+                ({"refine_max_pixels": 2_000_000}, True),
+                ({"enabled": True, "refine_max_pixels": 2_000_000}, True),
+                ({"enabled": False, "refine_max_pixels": 2_000_000}, False),
+                (CoarseToFineConfig(), True),
+                (CoarseToFineConfig(refine_max_pixels=2_000_000), True),
+                (CoarseToFineConfig(enabled=False, refine_max_pixels=2_000_000), False),
+            ):
+                with self.subTest(base=None if base is None else base.enabled, raw=raw):
+                    parsed = c2f.parse_coarse_to_fine_config(raw, base_config=base)
+                    self.assertEqual(parsed.enabled, exp_en)
         cfg = c2f.parse_coarse_to_fine_config({"refine_max_pixels": 2_000_000}, default_coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
         self.assertEqual((cfg.enabled, cfg.coarse_max_pixels, cfg.refine_max_pixels), (True, HIGHRES_IMAGE_MAX_PIXELS, 2_000_000))
-        self.assertFalse(c2f.parse_coarse_to_fine_config({"enabled": False}).enabled)
+        cfg_dc = c2f.parse_coarse_to_fine_config(CoarseToFineConfig(refine_max_pixels=2_000_000), default_coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
+        self.assertEqual(cfg_dc, cfg)
+        cfg_exp = c2f.parse_coarse_to_fine_config(CoarseToFineConfig(coarse_max_pixels=DEFAULT_IMAGE_MAX_PIXELS, refine_max_pixels=2_000_000), default_coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
+        self.assertEqual(cfg_exp.coarse_max_pixels, DEFAULT_IMAGE_MAX_PIXELS)
+        self.assertEqual(c2f.parse_coarse_to_fine_config({"refine_max_pixels": 2_000_000}, base_config=base_off).coarse_max_pixels, HIGHRES_IMAGE_MAX_PIXELS)
+        self.assertEqual(c2f.parse_coarse_to_fine_config(CoarseToFineConfig(crop_expand_ratio=3.0), base_config=base_off).coarse_max_pixels, HIGHRES_IMAGE_MAX_PIXELS)
+        self.assertEqual(set(CoarseToFineConfig().to_dict()), {"enabled", "coarse_max_pixels", "refine_max_pixels", "trigger_area_ratio", "trigger_min_image_pixels", "crop_expand_ratio", "min_crop_size"})
+        with self.assertRaises(InputValidationError):
+            c2f.parse_coarse_to_fine_config(None, allow_none=False)
+        for default_cfg in (base_off, base_on):
+            _, _, eff_omit, exp_omit = c2f.resolve_request_options({"state": "s"}, default_c2f=default_cfg)
+            self.assertEqual((eff_omit.enabled, exp_omit), (default_cfg.enabled, False))
+            with self.assertRaises(InputValidationError):
+                c2f.resolve_request_options({"state": "s", "coarse_to_fine": None}, default_c2f=default_cfg)
+            for val, exp_en in (
+                ({}, True), ({"crop_expand_ratio": 3.0}, True), (True, True), (CoarseToFineConfig(crop_expand_ratio=3.0), True),
+                (False, False), ({"enabled": False, "crop_expand_ratio": 3.0}, False), (CoarseToFineConfig(enabled=False, crop_expand_ratio=3.0), False),
+            ):
+                _, _, eff_pay, _ = c2f.resolve_request_options({"state": "s", "coarse_to_fine": val}, default_c2f=default_cfg)
+                _, _, eff_kw, _ = c2f.resolve_request_options({"state": "s"}, default_c2f=default_cfg, coarse_to_fine=val)
+                self.assertEqual((eff_pay.enabled, eff_kw.enabled), (exp_en, exp_en))
+                self.assertEqual((eff_pay.coarse_max_pixels, eff_kw.coarse_max_pixels), (HIGHRES_IMAGE_MAX_PIXELS, HIGHRES_IMAGE_MAX_PIXELS))
+            # Equivalent dict in payload + CoarseToFineConfig kwarg must not falsely conflict
+            _, _, eff_both, _ = c2f.resolve_request_options(
+                {"state": "s", "coarse_to_fine": {"crop_expand_ratio": 3.0}},
+                default_c2f=default_cfg,
+                coarse_to_fine=CoarseToFineConfig(crop_expand_ratio=3.0),
+            )
+            self.assertEqual((eff_both.enabled, eff_both.coarse_max_pixels, eff_both.crop_expand_ratio), (True, HIGHRES_IMAGE_MAX_PIXELS, 3.0))
         for kwargs in (
             {"enabled": 1}, {"coarse_max_pixels": True}, {"refine_max_pixels": 100},
             {"trigger_area_ratio": float("nan")}, {"trigger_min_image_pixels": -1}, {"crop_expand_ratio": 0.5}, {"min_crop_size": 0},
@@ -289,9 +334,12 @@ class CLIAndOpenAPITests(unittest.TestCase):
         for bad_req in (
             {"state": "Text", "questions": {"q": {"type": "noul", "instructions": "Ok?"}}, "coarse_to_fine": True},
             _bbox_req(f"data:image/png;base64,{TINY_PNG_B64}", c2f_opt={"unknown_option": 1}),
+            {**_bbox_req(f"data:image/png;base64,{TINY_PNG_B64}"), "coarse_to_fine": None},
         ):
             with self.subTest(bad_req=bad_req), self.assertRaises(ValueError):
                 server_mod.normalize(bad_req, {})
+        with self.assertRaises(ValueError):
+            server_mod.structured_request({"state": "s", "questions": {"q": {"type": "box"}}, "coarse_to_fine": None}, {})
         with self.assertRaises(server_mod.RequestError) as ctx:
             server_mod.Backend(server_mod.parse_args([])).predict_with_headers(bbox_payload, {})
         self.assertEqual(ctx.exception.status, 400)
@@ -480,6 +528,101 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
                 )
                 self.assertEqual((set(out_ov["answers"]), out_ov["answers"]["q_after"]["choice"], len(model.calls), out_ov["usage"]["input_tokens"]), ({"q", "q_after"}, "yes", 2, sum(c[2] for c in model.calls)))
                 self.assertAlmostEqual(out_ov["answers"]["q"]["bbox"]["x1"], ov_box[0], places=6)
+
+    def test_coarse_to_fine_implicit_enable_across_python_cli_and_http(self):
+        import inference as cli_mod
+        from PIL import Image
+        from tests.test_http_profiles import _running_safetensors_http_server
+
+        encoder, img_4k = self._build_processor(), Image.new("RGB", (3840, 2160))
+        model = self._make_model()
+        # Predictor init defaults & explicit configs (with/without enabled) + image_max_pixels parity
+        for init_c2f, exp_calls in (
+            (None, 1), (False, 1), (True, 2), ({}, 2), ({"crop_expand_ratio": 3.0}, 2),
+            ({"enabled": False, "crop_expand_ratio": 3.0}, 1),
+            (CoarseToFineConfig(), 2), (CoarseToFineConfig(crop_expand_ratio=3.0), 2),
+            (CoarseToFineConfig(enabled=False, crop_expand_ratio=3.0), 1),
+        ):
+            with self.subTest(init_c2f=init_c2f):
+                model.reset()
+                self._make_predictor(model, encoder, coarse_to_fine=init_c2f).predict(_bbox_req(img_4k))
+                self.assertEqual(len(model.calls), exp_calls)
+
+        p_hr_dc = self._make_predictor(model, encoder, image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS, coarse_to_fine=CoarseToFineConfig(refine_max_pixels=2_000_000))
+        self.assertEqual((p_hr_dc.coarse_to_fine.enabled, p_hr_dc.coarse_to_fine.coarse_max_pixels, p_hr_dc.coarse_to_fine.refine_max_pixels), (True, HIGHRES_IMAGE_MAX_PIXELS, 2_000_000))
+        model.reset()
+        p_hr_dc.predict(_bbox_req(img_4k))
+        self.assertTrue(len(model.calls) == 2 and model.calls[0][1] > 3000)
+
+        # Per-request overrides on both default (off) and C2F-enabled (on) Predictors + base_config inheritance
+        for srv_c2f, omit_calls in ((None, 1), (True, 2)):
+            pred = self._make_predictor(model, encoder, coarse_to_fine=srv_c2f)
+            model.reset()
+            pred.predict(_bbox_req(img_4k))
+            self.assertEqual(len(model.calls), omit_calls)
+            model.reset()
+            pred.predict(_bbox_req(img_4k), coarse_to_fine=None)
+            self.assertEqual(len(model.calls), omit_calls)
+            for req_c2f, exp_calls in (
+                ({}, 2), ({"crop_expand_ratio": 3.0}, 2), (True, 2), (CoarseToFineConfig(), 2),
+                (CoarseToFineConfig(crop_expand_ratio=3.0), 2), (False, 1),
+                ({"enabled": False, "crop_expand_ratio": 3.0}, 1),
+                (CoarseToFineConfig(enabled=False, crop_expand_ratio=3.0), 1),
+            ):
+                with self.subTest(srv_c2f=srv_c2f, req_c2f=req_c2f):
+                    model.reset()
+                    pred.predict(_bbox_req(img_4k, c2f_opt=req_c2f))
+                    self.assertEqual(len(model.calls), exp_calls)
+                    model.reset()
+                    pred.predict(_bbox_req(img_4k), coarse_to_fine=req_c2f)
+                    self.assertEqual(len(model.calls), exp_calls)
+        model.reset()
+        p_hr_dc.predict({"state": "Inspect.", "images": [img_4k], "questions": {"q_c": _choice_q(), "q_b": _bbox_q()}}, image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS, coarse_to_fine=CoarseToFineConfig(crop_expand_ratio=3.0))
+        self.assertTrue(len(model.calls) == 3 and model.calls[0][1] > 3000 and model.calls[1][1] > 3000)
+
+        # CLI main() end-to-end with omitted / partial-dict / empty-dict / disabled-dict / --coarse-to-fine / null rejection
+        png_4k_url = f"data:image/png;base64,{_png_b64(3840, 2160)}"
+        with TemporaryDirectory() as folder:
+            def _real_load(_p, _d, _pp=None, **_kw):
+                return self._make_predictor(model, encoder, image_max_pixels=_kw.get("image_max_pixels"), coarse_to_fine=_kw.get("coarse_to_fine"), max_forward_passes=_kw.get("max_forward_passes"))
+
+            for cli_flags, req_c2f, exp_calls in (
+                ([], None, 1), ([], {}, 2), ([], {"crop_expand_ratio": 3.0}, 2),
+                ([], {"enabled": False, "crop_expand_ratio": 3.0}, 1),
+                (["--coarse-to-fine"], None, 2), (["--coarse-to-fine"], {"enabled": False}, 1),
+            ):
+                with self.subTest(cli_flags=cli_flags, req_c2f=req_c2f):
+                    in_f, out_f = Path(folder) / "in.json", Path(folder) / "out.json"
+                    in_f.write_text(json.dumps(_bbox_req(png_4k_url, c2f_opt=req_c2f)), encoding="utf-8")
+                    model.reset()
+                    with patch.object(cli_mod, "load_model", side_effect=_real_load):
+                        cli_mod.main(["--model", "/tmp/m.safetensors", "--input", str(in_f), "--output", str(out_f), *cli_flags])
+                    self.assertEqual(json.loads(out_f.read_text(encoding="utf-8"))["answers"]["q"]["type"], "bbox")
+                    self.assertEqual(len(model.calls), exp_calls)
+
+            null_in = Path(folder) / "null.json"
+            null_in.write_text(json.dumps({**_bbox_req(png_4k_url), "coarse_to_fine": None}), encoding="utf-8")
+            with self.assertRaises(SystemExit), patch("sys.stderr"), patch.object(cli_mod, "load_model") as mock_load:
+                cli_mod.main(["--model", "/tmp/m.safetensors", "--input", str(null_in)])
+            mock_load.assert_not_called()
+
+        # Real-Predictor HTTP loopback (default server vs --coarse-to-fine server + per-request overrides)
+        for srv_argv, exp_health_en, cases in (
+            ([], False, [(None, 1), ({}, 2), ({"crop_expand_ratio": 3.0}, 2), ({"enabled": False, "crop_expand_ratio": 3.0}, 1), (True, 2), (False, 1)]),
+            (["--coarse-to-fine"], True, [(None, 2), ({}, 2), ({"crop_expand_ratio": 3.0}, 2), ({"enabled": False}, 1), (False, 1)]),
+        ):
+            with _running_safetensors_http_server(srv_argv, load_model_fn=_real_load) as (url, _, _):
+                self.assertEqual(_http_json(f"{url}/health")["coarse_to_fine"]["enabled"], exp_health_en)
+                for req_c2f, exp_calls in cases:
+                    with self.subTest(srv_argv=srv_argv, req_c2f=req_c2f):
+                        model.reset()
+                        _http_json(f"{url}/v1/decisions", _bbox_req(png_4k_url, c2f_opt=req_c2f))
+                        self.assertEqual(len(model.calls), exp_calls)
+                for bad_body in ({**_text_req(1), "coarse_to_fine": {}}, {**_bbox_req(png_4k_url), "coarse_to_fine": None}):
+                    with self.assertRaises(urlerror.HTTPError) as err:
+                        _http_json(f"{url}/v1/decisions", bad_body)
+                    self.assertEqual(err.exception.code, 400)
+                self.assertIn("q0", _http_json(f"{url}/v1/decisions", {**_text_req(1), "coarse_to_fine": {"enabled": False}})["answers"])
 
     def test_cli_and_http_loopback_200_and_400(self):
         import inference as cli_mod

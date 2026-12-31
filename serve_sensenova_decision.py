@@ -358,7 +358,7 @@ def normalize(payload, parts, legacy=False, media_root=None, limit=256 << 20):
     if "image_max_pixels" in payload:
         request["image_max_pixels"] = validate_image_max_pixels(payload["image_max_pixels"])
     if "coarse_to_fine" in payload:
-        if parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+        if parse_coarse_to_fine_config(payload["coarse_to_fine"], allow_none=False).enabled:
             validate_c2f_compatibility(request)
         request["coarse_to_fine"] = payload["coarse_to_fine"]
     return request, shorthand, box_ids
@@ -370,7 +370,7 @@ def structured_request(payload, parts):
         raise ValueError("Use assets or native media separately.")
     if "image_max_pixels" in payload:
         validate_image_max_pixels(payload["image_max_pixels"])
-    if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+    if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"], allow_none=False).enabled:
         validate_c2f_compatibility(payload)
     if "assets" not in payload:
         if parts:

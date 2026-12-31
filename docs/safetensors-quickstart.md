@@ -204,7 +204,7 @@ curl -i -sS -H 'Content-Type: application/json' \
 By default, SenseNova-Decision preserves `image_max_pixels = 1638400` (`1.64M`) and single-pass inference for full backwards compatibility. For high-resolution screens, dense UIs, or tall scrollable pages, you can opt in to:
 
 - **High-resolution input (`image_max_pixels` up to `3276800` / `3.28M`)**: configurable via checkpoint `config.json`, Python `load_model(..., image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)`, CLI `--image-max-pixels 3276800`, or per-request JSON `"image_max_pixels": 3276800`. Note that Structured JSON assets enforce a `1568 px` per-side cap, so use the native `images` format for 4K / `3.28M` inputs.
-- **Coarse-to-Fine (`coarse_to_fine`) single-pass refinement**: opt-in whole-image-first two-stage localization for single-image `bbox` / `box` questions. Stage 1 runs a whole-image pass; only when the predicted target is small at the processed resolution and fits inside a margin-enclosed native crop (`<= refine_max_pixels`, zero secondary downsampling) does Stage 2 refine once and map coordinates back to `[0, 1]` with boundary, degeneracy, and confidence guards (keeping the coarse box otherwise).
+- **Coarse-to-Fine (`coarse_to_fine`) single-pass refinement**: opt-in whole-image-first two-stage localization for single-image `bbox` / `box` questions. Omit `coarse_to_fine` (or pass `None` / `False` at `load_model()`) to keep it disabled by default; passing `True`, `CoarseToFineConfig(...)`, or a JSON config object enables it unless `enabled=False` is explicitly set (in JSON requests, omit `coarse_to_fine` or pass `false` rather than `null`). Stage 1 runs a whole-image pass; only when the predicted target is small at the processed resolution and fits inside a margin-enclosed native crop (`<= refine_max_pixels`, zero secondary downsampling) does Stage 2 refine once and map coordinates back to `[0, 1]` with boundary, degeneracy, and confidence guards (keeping the coarse box otherwise).
 
 ```python
 import json
@@ -218,7 +218,6 @@ predictor = load_model(
     "./models/SenseNova-Decision-4B",
     image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
     coarse_to_fine=CoarseToFineConfig(
-        enabled=True,
         coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
         refine_max_pixels=1_638_400,
     ),

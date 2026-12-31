@@ -285,7 +285,7 @@ def main(argv=None):
         if isinstance(payload, dict):
             if "image_max_pixels" in payload:
                 validate_image_max_pixels(payload["image_max_pixels"])
-            if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"]).enabled:
+            if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"], allow_none=False).enabled:
                 validate_c2f_compatibility(payload)
         resolve_profile_and_route(
             payload,

@@ -7,6 +7,7 @@ orchestration with zero PyTorch or accelerator imports at module load time.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import functools
 import json
 import math
 from pathlib import Path
@@ -233,9 +234,14 @@ def unmap_bbox_from_crop(local_bbox_norm: Sequence[float] | Mapping[str, float],
 
 @dataclass(frozen=True)
 class CoarseToFineConfig:
-    """Validated opt-in configuration for whole-image-first single-pass refinement."""
+    """Validated configuration for whole-image-first single-pass refinement.
 
-    enabled: bool = False
+    Defaults to ``enabled=True`` when instantiated directly; opt-in gating
+    defaults to ``coarse_to_fine=None`` (disabled) on Predictor, CLI, and HTTP
+    entrypoints unless an explicit config/dict/flag is supplied.
+    """
+
+    enabled: bool = True
     coarse_max_pixels: int = DEFAULT_IMAGE_MAX_PIXELS
     refine_max_pixels: int = DEFAULT_IMAGE_MAX_PIXELS
     trigger_area_ratio: float = 0.15
@@ -260,27 +266,51 @@ class CoarseToFineConfig:
         return asdict(self)
 
 
-_CONFIG_FIELDS = frozenset(CoarseToFineConfig.__dataclass_fields__)
+_CONFIG_FIELD_NAMES = tuple(CoarseToFineConfig.__dataclass_fields__)
+_CONFIG_FIELDS = frozenset(_CONFIG_FIELD_NAMES)
+_orig_c2f_init = CoarseToFineConfig.__init__
+
+
+@functools.wraps(_orig_c2f_init)
+def _tracking_c2f_init(self: CoarseToFineConfig, *args: Any, **kwargs: Any) -> None:
+    _orig_c2f_init(self, *args, **kwargs)
+    object.__setattr__(self, "_explicit_fields", frozenset(_CONFIG_FIELD_NAMES[: len(args)]) | frozenset(kwargs))
+
+
+CoarseToFineConfig.__init__ = _tracking_c2f_init  # type: ignore[method-assign]
 
 
 def parse_coarse_to_fine_config(
-    value: Any, *, default_coarse_max_pixels: int | None = None, base_config: CoarseToFineConfig | None = None,
+    value: Any,
+    *,
+    default_coarse_max_pixels: int | None = None,
+    base_config: CoarseToFineConfig | None = None,
+    allow_none: bool = True,
 ) -> CoarseToFineConfig:
-    """Normalize ``None``, ``bool``, ``Mapping``, or ``CoarseToFineConfig`` into a validated config."""
-    if isinstance(value, CoarseToFineConfig):
-        return value
+    """Normalize ``None`` (when ``allow_none``), ``bool``, ``Mapping``, or ``CoarseToFineConfig``."""
     kwargs: dict[str, Any] = base_config.to_dict() if base_config is not None else {}
-    if value is None or isinstance(value, bool):
-        kwargs["enabled"] = bool(value)
+    explicit_keys: frozenset[str] | set[str] = frozenset()
+    if value is None and allow_none:
+        kwargs["enabled"] = False
+    elif isinstance(value, bool):
+        kwargs["enabled"] = value
+    elif isinstance(value, CoarseToFineConfig):
+        explicit_keys = getattr(value, "_explicit_fields", _CONFIG_FIELDS)
+        for k in explicit_keys:
+            kwargs[k] = getattr(value, k)
+        if "enabled" not in explicit_keys:
+            kwargs["enabled"] = True
     elif isinstance(value, Mapping):
         unknown = sorted(str(k) for k in value if k not in _CONFIG_FIELDS)
         if unknown:
             raise InputValidationError(f"Unknown coarse_to_fine field(s): {', '.join(unknown)}")
+        explicit_keys = set(value.keys())
         kwargs.update(value)
-        kwargs.setdefault("enabled", True)
+        if "enabled" not in explicit_keys:
+            kwargs["enabled"] = True
     else:
         raise InputValidationError("coarse_to_fine must be a boolean, mapping, or CoarseToFineConfig")
-    if default_coarse_max_pixels is not None and not (isinstance(value, Mapping) and "coarse_max_pixels" in value):
+    if default_coarse_max_pixels is not None and "coarse_max_pixels" not in explicit_keys:
         kwargs["coarse_max_pixels"] = default_coarse_max_pixels
     return CoarseToFineConfig(**kwargs)
 
@@ -332,7 +362,9 @@ def resolve_request_options(
         raise InputValidationError("Conflicting explicit image_max_pixels and request image_max_pixels")
     req_px = explicit_px if explicit_px is not None else payload_px
     def parse_opt(val: Any) -> CoarseToFineConfig:
-        return parse_coarse_to_fine_config(val, default_coarse_max_pixels=req_px, base_config=default_c2f)
+        return parse_coarse_to_fine_config(
+            val, default_coarse_max_pixels=req_px, base_config=default_c2f, allow_none=False
+        )
 
     p_exp = parse_opt(coarse_to_fine) if coarse_to_fine is not None else None
     p_pay = parse_opt(payload["coarse_to_fine"]) if "coarse_to_fine" in payload else None

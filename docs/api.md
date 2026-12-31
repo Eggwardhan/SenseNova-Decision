@@ -221,7 +221,7 @@ print(predict(payload)["answers"]["parcel"]["box"])
 | `--no-fast-kernels` | 未设置 | 禁用 Safetensors FLA 调优缓存预填与解码层 BF16 Prefill 融合算子（不影响 `--cuda-graph`） |
 | `--allow-request-profile` | 未设置 | 允许客户端在 Safetensors 请求体中传入 `"profile"` 覆盖基础模型名的默认配置（与 `-raw` / `-decisive` 后缀锁定路由冲突时返回 `400`） |
 | `--image-max-pixels` | `1638400` | Safetensors 默认图像像素上限（默认沿用权重或内置 `1638400` / `1.64M`，可选高分辨率最高 `3276800` / `3.28M`）；也可在单个 JSON 请求中传入 `"image_max_pixels"` 覆盖 |
-| `--coarse-to-fine` | 未设置 | 在 Safetensors 模式下默认启用全图优先两阶段 Coarse-to-Fine 定位细化（仅作用于单图 `bbox` / `box` 问题）；也可按请求传入 `"coarse_to_fine": true` 或配置对象开启 |
+| `--coarse-to-fine` | 未设置 | 在 Safetensors 模式下默认启用全图优先两阶段 Coarse-to-Fine 定位细化（仅作用于单图 `bbox` / `box` 问题）；也可按请求传入 `"coarse_to_fine": true`、配置对象（省略 `enabled` 时默认启用）或 `false` / `{"enabled": false}` 显式关闭 |
 | `--max-forward-passes` | 未设置 | 可选的服务端硬上限，限制单请求总前向次数（覆盖全部问题与精修前向，不可被请求体覆盖）。未设置时保留每题 1 次基础前向，仅将可选精修额外前向封顶为 `16` 次 |
 | `--media-root` | 未设置 | 默认从项目根目录解析相对路径，仅允许访问 `examples/assets/` 内的文件。指定目录后，从该目录解析相对路径，且仅允许访问其中的文件 |
 | `--max-request-mib` | `256` | 请求体大小上限，单位为 MiB。gzip、zstd 解压前后和原生请求中展开后的图片总字节数均受此限制，结构化请求另有 32 MiB 上限 |

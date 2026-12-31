@@ -294,7 +294,7 @@ class _DeterministicPredictorDouble:
 
 
 @contextmanager
-def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config=None):
+def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config=None, *, load_model_fn=None):
     predictor_kwargs = dict(predictor_kwargs or {})
     public_sig = inspect.signature(sensenova_pkg.load_model)
 
@@ -314,7 +314,7 @@ def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config
     if profile_config is not None:
         args.profile_config = profile_config
     with (
-        patch("sensenova_decision.load_model", side_effect=fake_load_model),
+        patch("sensenova_decision.load_model", side_effect=load_model_fn or fake_load_model),
         patch(
             "sensenova_decision.fast_runtime.executor.resolve_target_device",
             side_effect=fake_resolve_device,
