@@ -15,6 +15,15 @@ from sensenova_decision.calibration import (
     PROFILE_ALIASES,
     resolve_profile_and_route,
 )
+from sensenova_decision.coarse_to_fine import (
+    DEFAULT_IMAGE_MAX_PIXELS,
+    DEFAULT_MAX_EXTRA_FORWARD_PASSES,
+    HIGHRES_IMAGE_MAX_PIXELS,
+    parse_coarse_to_fine_config,
+    validate_c2f_compatibility,
+    validate_image_max_pixels,
+    validate_max_forward_passes,
+)
 from sensenova_decision.fast_runtime.constants import (
     DEFAULT_QUANTIZATION_MODE,
     QUANTIZATION_MODES,
@@ -52,6 +61,9 @@ class SenseNovaDecisionModel:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        image_max_pixels=None,
+        coarse_to_fine=None,
+        max_forward_passes=None,
     ):
         if batch_token_budget is not None:
             import warnings
@@ -76,6 +88,9 @@ class SenseNovaDecisionModel:
             and config_path is None
             and settings_overrides is None
             and calibrator is None
+            and image_max_pixels is None
+            and coarse_to_fine is None
+            and max_forward_passes is None
         ):
             self.native = _load_model(self.model_dir, device, processor_path)
         else:
@@ -96,18 +111,33 @@ class SenseNovaDecisionModel:
                 config_path=config_path,
                 settings_overrides=settings_overrides,
                 calibrator=calibrator,
+                image_max_pixels=image_max_pixels,
+                coarse_to_fine=coarse_to_fine,
+                max_forward_passes=max_forward_passes,
             )
 
     @property
     def model(self):
         return self.native.model
 
-    def predict(self, payload, *, profile=None, include_profile_meta=False):
+    def predict(
+        self,
+        payload,
+        *,
+        profile=None,
+        include_profile_meta=False,
+        image_max_pixels=None,
+        coarse_to_fine=None,
+    ):
         kwargs = {}
         if profile is not None:
             kwargs["profile"] = profile
         if include_profile_meta:
             kwargs["include_profile_meta"] = True
+        if image_max_pixels is not None:
+            kwargs["image_max_pixels"] = image_max_pixels
+        if coarse_to_fine is not None:
+            kwargs["coarse_to_fine"] = coarse_to_fine
         return self.native.predict(payload, **kwargs)
 
 
@@ -130,6 +160,9 @@ def load_model(
     config_path=None,
     settings_overrides=None,
     calibrator=None,
+    image_max_pixels=None,
+    coarse_to_fine=None,
+    max_forward_passes=None,
 ):
     return SenseNovaDecisionModel(
         model_dir,
@@ -149,6 +182,9 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        image_max_pixels=image_max_pixels,
+        coarse_to_fine=coarse_to_fine,
+        max_forward_passes=max_forward_passes,
     )
 
 
@@ -229,6 +265,32 @@ def build_parser():
             "nvfp4_fp8down, nvfp4 (sm_120), or fp8 (sm_89+)"
         ),
     )
+    parser.add_argument(
+        "--image-max-pixels",
+        "--image_max_pixels",
+        dest="image_max_pixels",
+        type=int,
+        default=None,
+        help=f"Override image pixel budget (default: {DEFAULT_IMAGE_MAX_PIXELS}; up to {HIGHRES_IMAGE_MAX_PIXELS})",
+    )
+    parser.add_argument(
+        "--coarse-to-fine",
+        "--coarse_to_fine",
+        dest="coarse_to_fine",
+        action="store_true",
+        help="Enable opt-in whole-image-first two-stage coarse-to-fine localization refinement",
+    )
+    parser.add_argument(
+        "--max-forward-passes",
+        "--max_forward_passes",
+        dest="max_forward_passes",
+        type=int,
+        default=None,
+        help=(
+            "Optional hard cap on total forward passes per request across all questions and refinement "
+            f"passes (unset by default: keeps 1 base pass per question and caps optional refinement at {DEFAULT_MAX_EXTRA_FORWARD_PASSES} extra passes)"
+        ),
+    )
     return parser
 
 
@@ -237,11 +299,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     explicit_cli_profile = args.profile if getattr(args, "_explicit_profile", False) else None
     try:
+        cli_max_pixels = validate_image_max_pixels(args.image_max_pixels, allow_none=True)
+        cli_max_passes = validate_max_forward_passes(args.max_forward_passes, allow_none=True)
         payload = (
             json.load(sys.stdin)
             if args.input == Path("-")
             else json.loads(args.input.read_text(encoding="utf-8"))
         )
+        if isinstance(payload, dict):
+            if "image_max_pixels" in payload:
+                validate_image_max_pixels(payload["image_max_pixels"])
+            if "coarse_to_fine" in payload and parse_coarse_to_fine_config(payload["coarse_to_fine"], allow_none=False).enabled:
+                validate_c2f_compatibility(payload)
         resolve_profile_and_route(
             payload,
             base_model=DEFAULT_BASE_MODEL,
@@ -261,6 +330,9 @@ def main(argv=None):
             quantization=args.quantization,
             enable_profile_routes=args.enable_profile_routes,
             allow_request_profile=args.allow_request_profile,
+            image_max_pixels=cli_max_pixels,
+            coarse_to_fine=True if args.coarse_to_fine else None,
+            max_forward_passes=cli_max_passes,
         )
         prediction = model.predict(
             payload,

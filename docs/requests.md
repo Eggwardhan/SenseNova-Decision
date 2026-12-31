@@ -117,7 +117,7 @@ GGUF、Safetensors 和 HTTP 接口默认支持 `choice`、`score`、`noul` 和 `
 
 坐标原点位于图像左上角。`(x1, y1)` 和 `(x2, y2)` 分别表示预测框的左上角和右下角。将横坐标乘以图像宽度、纵坐标乘以图像高度，即可得到像素坐标。
 
-使用 [locate.py](../examples/locate.py) 可从 PNG 或 JPEG 文件生成单项定位请求，结果可从 `answers.object.bbox` 读取。
+使用 [locate.py](../examples/locate.py) 可从 PNG 或 JPEG 文件生成单项定位请求，结果可从 `answers.object.bbox` 读取。对于高分辨率图像或细小目标，在 Safetensors 后端下可额外传入 `--image-max-pixels 3276800` 和 `--coarse-to-fine`（或在请求体中设置 `"image_max_pixels"` 与 `"coarse_to_fine"`）；详见 [safetensors-quickstart_CN.md](safetensors-quickstart_CN.md)。
 
 **Linux 和 macOS**
 

@@ -61,6 +61,29 @@ def schemas(
     probability = {"type": "number", "minimum": 0, "maximum": 1}
     index = {"type": "integer", "const": 0}
     seconds = {"type": "number", "minimum": 0}
+    px_budget = {"type": "integer", "minimum": 65536, "maximum": 3276800, "default": 1638400}
+    c2f_config = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "enabled": {
+                "type": "boolean",
+                "default": True,
+                "description": (
+                    "Defaults to true when a coarse_to_fine config object is provided "
+                    "(pass false to disable); requests omitting coarse_to_fine inherit "
+                    "the server default (disabled unless --coarse-to-fine is set)."
+                ),
+            },
+            "coarse_max_pixels": px_budget,
+            "refine_max_pixels": px_budget,
+            "trigger_area_ratio": {**probability, "default": 0.15},
+            "trigger_min_image_pixels": {"type": "integer", "minimum": 0, "default": 1638400},
+            "crop_expand_ratio": {"type": "number", "minimum": 1, "default": 4.0},
+            "min_crop_size": {"type": "integer", "minimum": 1, "default": 1024},
+        },
+    }
+    coarse_to_fine = {"oneOf": [{"type": "boolean"}, ref("CoarseToFineConfig")]}
     content = {"type": ["string", "object", "array"]}
     description = {"type": ["string", "object", "array", "null"]}
     options = mapping(description, minProperties=1, maxProperties=255)
@@ -100,6 +123,7 @@ def schemas(
         "images": array({"oneOf": [text, ref("Media")]}),
         "videos": array({"oneOf": [text, ref("Media"), ref("VideoFrames")]}, maxItems=1),
         "assets": mapping(ref("Asset"), minProperties=1),
+        "image_max_pixels": px_budget,
     }
     if allow_request_profile:
         inputs["profile"] = profile_prop
@@ -122,7 +146,7 @@ def schemas(
         "description": "Requests use the structured format by default. Native media fields or bbox and "
                        "temporal_grounding questions select the native format. Native choice and score require "
                        "at least two options or levels." + route_note,
-        "properties": {**inputs, "questions": {"oneOf": [
+        "properties": {**inputs, "coarse_to_fine": coarse_to_fine, "questions": {"oneOf": [
             mapping(ref("Question"), minProperties=1), array(ref("Question"), minItems=1)]}},
         "not": {"anyOf": [{"required": pair} for pair in request_forbidden]},
     }
@@ -131,6 +155,8 @@ def schemas(
         "state": content,
         "questions": mapping(ref("StructuredQuestion"), minProperties=1),
         "assets": mapping(ref("StructuredAsset"), minProperties=1),
+        "image_max_pixels": px_budget,
+        "coarse_to_fine": coarse_to_fine,
     }
     if allow_request_profile:
         structured_props["profile"] = profile_prop
@@ -278,6 +304,19 @@ def schemas(
             "cuda_graph": {"type": "object"},
             "fp32_heads": mapping(text),
             "readout_precision": mapping(precision_entry),
+            "image_max_pixels": px_budget,
+            "coarse_to_fine": {
+                **c2f_config,
+                "required": list(c2f_config["properties"]),
+                "properties": {
+                    **c2f_config["properties"],
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Whether coarse-to-fine refinement is enabled by default on this server.",
+                    },
+                },
+            },
+            "max_forward_passes": {"type": ["integer", "null"], "minimum": 1, "default": None},
         },
     }
     health_unavailable = {
@@ -295,6 +334,7 @@ def schemas(
     }
     return {
         "Media": media, "VideoFrames": frames, "Asset": asset, "StructuredAsset": structured_asset,
+        "CoarseToFineConfig": c2f_config,
         "Question": {"oneOf": questions}, "Answer": {"oneOf": answers},
         "StructuredAnswer": structured_answers,
         "StructuredQuestion": {"oneOf": [questions[i] for i in (0, 1, 2, 4)]},
