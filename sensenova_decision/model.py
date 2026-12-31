@@ -8,6 +8,7 @@ from torch.nn import functional as F
 from transformers import Qwen3_5Config, Qwen3_5Model
 
 from .calibration import rating_stats as _rating_stats
+from .fast_runtime.constants import iter_module_tree_owners
 from .fast_runtime.fused_ops import sync_fast_prefill
 from .fast_runtime.precision import (
     _autocast_disabled_ctx,
@@ -125,13 +126,25 @@ class DecisionModel(nn.Module):
 
     def _notify_lifecycle_change(self) -> None:
         sync_fast_prefill(self)
-        if getattr(self, "_quantization_active", False):
+        if getattr(self, "_quantization_active", False) or getattr(
+            getattr(self, "model", None), "_quantization_active", False
+        ):
             from .fast_runtime.quantization.fusion import clear_fusion_caches
 
             clear_fusion_caches(self)
-        runner = getattr(self, "_graph_runner", None)
-        if runner is not None and callable(getattr(runner, "reset", None)):
-            runner.reset()
+        seen_runners: set[int] = set()
+        candidates = []
+        direct_runner = getattr(self, "_graph_runner", None)
+        if direct_runner is not None:
+            candidates.append(direct_runner)
+        candidates.extend(iter_module_tree_owners(self, "_sensenova_graph_runner_ref"))
+        for runner in candidates:
+            rid = id(runner)
+            if rid in seen_runners:
+                continue
+            seen_runners.add(rid)
+            if callable(getattr(runner, "reset", None)):
+                runner.reset()
 
     def _run_managed_cast(self, op):
         self._in_managed_cast = True

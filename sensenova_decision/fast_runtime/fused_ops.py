@@ -5,7 +5,14 @@ from __future__ import annotations
 import types
 from typing import Any
 
-from .constants import MAX_FUSED_SWIGLU_TOKENS, clear_module_tree_owner, tag_module_tree_owner
+from .constants import (
+    MAX_FUSED_SWIGLU_TOKENS,
+    clear_module_tree_owner,
+    is_graph_runner_active_or_captured,
+    iter_module_tree,
+    iter_module_tree_owners,
+    tag_module_tree_owner,
+)
 from .precision import is_qwen35_one_plus_w_rmsnorm
 
 try:
@@ -271,7 +278,72 @@ def _infer_backbone_device_type(root_model: Any, text_model: Any) -> str:
                 dev = getattr(param, "device", None)
                 if dev is not None and getattr(dev, "type", None) is not None:
                     return str(dev.type).lower()
+    for layer in getattr(text_model, "layers", ()):
+        if hasattr(layer, "parameters"):
+            for param in layer.parameters():
+                dev = getattr(param, "device", None)
+                if dev is not None and getattr(dev, "type", None) is not None:
+                    return str(dev.type).lower()
     return "cpu"
+
+
+def _assert_prefill_mutation_allowed(
+    root_model: Any,
+    *,
+    fuse_ffn: bool,
+    action: str,
+) -> None:
+    """Fail closed before mutating prefill hooks if any module in the tree is graph- or externally-owned."""
+    modules = iter_module_tree(root_model)
+    related_roots: dict[int, Any] = {id(root_model): root_model}
+    runners: dict[int, Any] = {}
+
+    for mod in modules:
+        for pred in iter_module_tree_owners(mod, "_sensenova_predictor_ref", recurse=False):
+            if getattr(pred, "_closed", False):
+                continue
+            pred_model = getattr(pred, "model", None)
+            if pred_model is not None:
+                related_roots[id(pred_model)] = pred_model
+            pred_runner = getattr(pred, "graph_runner", None)
+            if pred_runner is not None:
+                runners[id(pred_runner)] = pred_runner
+            if pred_model is not root_model:
+                raise RuntimeError(
+                    f"Cannot {action} fast prefill on a model or shared submodule owned by "
+                    "another active Predictor."
+                )
+        for runner in iter_module_tree_owners(mod, "_sensenova_graph_runner_ref", recurse=False):
+            runners[id(runner)] = runner
+        for owner in iter_module_tree_owners(mod, "_sensenova_quant_owner_ref", recurse=False):
+            related_roots[id(owner)] = owner
+
+    for obj in list(related_roots.values()):
+        for candidate in (obj, getattr(obj, "model", None)):
+            r = getattr(candidate, "_graph_runner", None) if candidate is not None else None
+            if r is not None:
+                runners[id(r)] = r
+
+    for runner in runners.values():
+        if is_graph_runner_active_or_captured(runner):
+            raise RuntimeError(
+                f"Cannot {action} fast prefill while an active or captured CUDA Graph runner "
+                "owns this model or any shared submodule. Apply prefill optimizations before "
+                "attaching or capturing CUDA Graphs."
+            )
+
+    if fuse_ffn and action == "install":
+        for mod in modules:
+            if (
+                getattr(mod, "_quantization_active", False)
+                or getattr(mod, "_is_quantized_linear", False)
+                or hasattr(mod, "gate_up_proj")
+                or hasattr(mod, "_orig_unfused_mlp_forward")
+            ):
+                raise RuntimeError(
+                    "Cannot install fast prefill FFN packing on a quantized or projection-fused "
+                    "model or shared submodule; pass fuse_ffn=False instead."
+                )
 
 
 def _uninstalled_prefill_result(reason: str) -> dict[str, Any]:
@@ -288,6 +360,7 @@ def install_fast_prefill(
     """Install packed_gate_up SwiGLU sharing and decoder-layer (1 + w) RMSNorm fusion."""
     if torch is None:
         return _uninstalled_prefill_result("torch_unavailable")
+    _assert_prefill_mutation_allowed(root_model, fuse_ffn=bool(fuse_ffn), action="install")
     if getattr(root_model, "training", False):
         return _uninstalled_prefill_result("training_mode")
 
@@ -356,6 +429,7 @@ def install_fast_prefill(
 
 def uninstall_fast_prefill(root_model: Any) -> dict[str, int]:
     """Restore original module ``forward`` methods while preserving current live parameter values."""
+    _assert_prefill_mutation_allowed(root_model, fuse_ffn=False, action="uninstall")
     text_model = _resolve_text_backbone(root_model)
     if text_model is None:
         return {"ffn_restored": 0, "norm_restored": 0}

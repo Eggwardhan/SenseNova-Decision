@@ -20,7 +20,13 @@ import types
 from typing import Any
 import weakref
 
-from ..constants import MAX_FUSED_SWIGLU_TOKENS, tag_module_tree_owner
+from ..constants import (
+    MAX_FUSED_SWIGLU_TOKENS,
+    is_graph_runner_active_or_captured,
+    iter_module_tree,
+    iter_module_tree_owners,
+    tag_module_tree_owner,
+)
 
 try:
     import torch
@@ -366,9 +372,7 @@ def clear_fusion_caches(root_model: Any) -> int:
     """Explicitly clear any cached partial-slice tensors across fused projections."""
     cleared = 0
     seen: set[int] = set()
-    if not hasattr(root_model, "modules"):
-        return 0
-    for mod in root_model.modules():
+    for mod in iter_module_tree(root_model):
         cache = getattr(mod, "_cache", None)
         if isinstance(cache, _SplitSliceCache) and id(cache) not in seen:
             seen.add(id(cache))
@@ -378,31 +382,20 @@ def clear_fusion_caches(root_model: Any) -> int:
 
 
 def _has_fast_prefill_installed(root_model: Any) -> bool:
-    if getattr(root_model, "_fast_prefill_installed", False):
-        return True
-    if hasattr(root_model, "modules"):
-        for mod in root_model.modules():
-            if (
-                hasattr(mod, "packed_gate_up")
-                or "packed_gate_up" in getattr(mod, "_buffers", {})
-                or hasattr(mod, "_sensenova_orig_mlp_forward")
-                or hasattr(mod, "_sensenova_orig_rmsnorm_forward")
-            ):
-                return True
+    for mod in iter_module_tree(root_model):
+        if (
+            getattr(mod, "_fast_prefill_installed", False)
+            or hasattr(mod, "packed_gate_up")
+            or "packed_gate_up" in getattr(mod, "_buffers", {})
+            or hasattr(mod, "_sensenova_orig_mlp_forward")
+            or hasattr(mod, "_sensenova_orig_rmsnorm_forward")
+        ):
+            return True
     return False
 
 
 def _is_graph_runner_active_or_captured(runner: Any) -> bool:
-    if runner is None:
-        return False
-    if getattr(runner, "_slots", None):
-        return True
-    stats = getattr(runner, "stats", None)
-    if stats is not None and (
-        getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
-    ):
-        return True
-    return False
+    return is_graph_runner_active_or_captured(runner)
 
 
 def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], list[Any]]:
@@ -419,37 +412,19 @@ def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], l
         if runner is not None and id(runner) not in related_runners:
             related_runners[id(runner)] = runner
 
-    def _iter_deref(obj: Any, attr: str):
-        raw = getattr(obj, attr, None)
-        if raw is None:
-            return
-        if isinstance(raw, (list, tuple, set)):
-            for item in list(raw):
-                target = item() if isinstance(item, weakref.ReferenceType) else item
-                if target is not None:
-                    yield target
-            return
-        if isinstance(raw, weakref.WeakSet):
-            for item in list(raw):
-                if item is not None:
-                    yield item
-            return
-        target = raw() if isinstance(raw, weakref.ReferenceType) else (raw() if callable(raw) else raw)
-        if target is not None:
-            yield target
-
-    modules = list(root_model.modules()) if hasattr(root_model, "modules") else [root_model]
-    for mod in modules:
-        for pred in _iter_deref(mod, "_sensenova_predictor_ref"):
+    for mod in iter_module_tree(root_model):
+        for pred in iter_module_tree_owners(mod, "_sensenova_predictor_ref", recurse=False):
             if not getattr(pred, "_closed", False):
                 active_predictors[id(pred)] = pred
                 _add_root(getattr(pred, "model", None))
                 _add_runner(getattr(pred, "graph_runner", None))
-        for prefill_owner in _iter_deref(mod, "_sensenova_prefill_owner_ref"):
+        for prefill_owner in iter_module_tree_owners(
+            mod, "_sensenova_prefill_owner_ref", recurse=False
+        ):
             _add_root(prefill_owner)
-        for quant_owner in _iter_deref(mod, "_sensenova_quant_owner_ref"):
+        for quant_owner in iter_module_tree_owners(mod, "_sensenova_quant_owner_ref", recurse=False):
             _add_root(quant_owner)
-        for runner in _iter_deref(mod, "_sensenova_graph_runner_ref"):
+        for runner in iter_module_tree_owners(mod, "_sensenova_graph_runner_ref", recurse=False):
             _add_runner(runner)
 
     for obj in list(related_roots.values()):
@@ -471,14 +446,13 @@ def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
 
 
 def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
-    if getattr(root_model, "_quantization_active", False):
-        return True
-    if hasattr(root_model, "modules"):
-        for mod in root_model.modules():
-            if getattr(mod, "_is_quantized_linear", False) or isinstance(
-                getattr(mod, "_cache", None), _SplitSliceCache
-            ):
-                return True
+    for mod in iter_module_tree(root_model):
+        if (
+            getattr(mod, "_quantization_active", False)
+            or getattr(mod, "_is_quantized_linear", False)
+            or isinstance(getattr(mod, "_cache", None), _SplitSliceCache)
+        ):
+            return True
     for layer in _resolve_decoder_layers(root_model):
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and (

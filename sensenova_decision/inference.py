@@ -35,7 +35,12 @@ from .fast_runtime import (
     resolve_target_device,
     uninstall_fast_prefill,
 )
-from .fast_runtime.constants import clear_module_tree_owner, tag_module_tree_owner
+from .fast_runtime.constants import (
+    clear_module_tree_owner,
+    is_graph_runner_active_or_captured,
+    iter_module_tree_owners,
+    tag_module_tree_owner,
+)
 from .model import DecisionModel
 from .processing import DecisionProcessor
 from .structured import MODEL, format_response
@@ -121,8 +126,34 @@ def _disabled_prefill(reason: str) -> dict:
     }
 
 
+def _assert_model_available_for_predictor(model) -> None:
+    """Fail closed if ``model`` or any shared submodule is owned by an active Predictor or graph runner."""
+    for pred in iter_module_tree_owners(model, "_sensenova_predictor_ref"):
+        if not getattr(pred, "_closed", False):
+            raise RuntimeError(
+                "Model or shared submodule is already owned by an active Predictor. "
+                "Call predictor.close() on the existing Predictor before wrapping it again."
+            )
+    runners = list(iter_module_tree_owners(model, "_sensenova_graph_runner_ref"))
+    for obj in (model, getattr(model, "model", None)):
+        r = getattr(obj, "_graph_runner", None) if obj is not None else None
+        if r is not None:
+            runners.append(r)
+    for runner in runners:
+        if is_graph_runner_active_or_captured(runner):
+            raise RuntimeError(
+                "Model or shared submodule already has an active or captured CUDA Graph runner. "
+                "Close the existing graph runner before creating a Predictor."
+            )
+
+
 class Predictor:
-    """Thread-safe inference wrapper around DecisionModel and DecisionProcessor."""
+    """Thread-safe inference wrapper around DecisionModel and DecisionProcessor.
+
+    Enforces single active-owner semantics per model/submodule tree: wrapping a
+    model (or any shared submodule) while another ``Predictor`` or active
+    ``BucketedCUDAGraphRunner`` owns it fails closed before any mutation.
+    """
 
     def __init__(
         self,
@@ -143,6 +174,7 @@ class Predictor:
         settings_overrides=None,
         calibrator=None,
     ):
+        _assert_model_available_for_predictor(model)
         self.model = model
         self.processor = processor
         self._closed = False
@@ -226,6 +258,7 @@ class Predictor:
         self.readout_precision = describe_readout_precision(self.model)
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
+        self._init_graph_runner: BucketedCUDAGraphRunner | None = None
         prefill_was_installed = bool(getattr(self.model, "_fast_prefill_installed", False))
         installed_prefill_here = False
         tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
@@ -237,7 +270,9 @@ class Predictor:
                 self._fla_lease_id = self.fla_kernels.get("lease_id")
                 self.prefill_fusion = install_fast_prefill(
                     self.model,
-                    fuse_ffn=not quant_active,
+                    fuse_ffn=not (
+                        quant_active or bool(getattr(self.model, "_quantization_active", False))
+                    ),
                 )
                 installed_prefill_here = (not prefill_was_installed) and bool(
                     self.prefill_fusion.get("installed", False)
@@ -267,18 +302,19 @@ class Predictor:
                 mode=effective_graph_mode,
                 configured_mode=self.configured_cuda_graph_mode,
             )
+            self._init_graph_runner = self.graph_runner
             self.model._graph_runner = self.graph_runner
             tag_module_tree_owner(self.model, "_sensenova_graph_runner_ref", self.graph_runner)
 
             if self.cuda_graph_mode == "auto" and not defer_warmup:
                 self.warmup_cuda_graphs()
         except BaseException:
+            self.close()
             if installed_prefill_here:
                 try:
                     uninstall_fast_prefill(self.model)
                 except Exception:
                     pass
-            self.close()
             raise
 
     def warmup_cuda_graphs(self, buckets=WARMUP_GRAPH_BUCKETS) -> dict:
@@ -319,16 +355,23 @@ class Predictor:
             if getattr(self, "_fla_lease_id", None) is not None:
                 release_fla_lease(self._fla_lease_id)
                 self._fla_lease_id = None
-            my_runner = getattr(self, "graph_runner", None)
-            if my_runner is not None:
-                if getattr(self, "model", None) is not None:
-                    clear_module_tree_owner(self.model, "_sensenova_graph_runner_ref", my_runner)
-                my_runner.close()
-                self.graph_runner = None
-            if getattr(self, "model", None) is not None:
-                if my_runner is not None and getattr(self.model, "_graph_runner", None) is my_runner:
-                    self.model._graph_runner = None
-                clear_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
+            owned_runners: list[object] = []
+            for attr in ("graph_runner", "_init_graph_runner"):
+                r = getattr(self, attr, None)
+                if r is not None and not any(r is existing for existing in owned_runners):
+                    owned_runners.append(r)
+            self.graph_runner = None
+            self._init_graph_runner = None
+            model = getattr(self, "model", None)
+            for runner in owned_runners:
+                if model is not None:
+                    clear_module_tree_owner(model, "_sensenova_graph_runner_ref", runner)
+                runner.close()
+            if model is not None:
+                current_runner = getattr(model, "_graph_runner", None)
+                if current_runner is not None and any(current_runner is r for r in owned_runners):
+                    model._graph_runner = None
+                clear_module_tree_owner(model, "_sensenova_predictor_ref", self)
 
     @torch.inference_mode()
     @_memory_hint(loading=False)

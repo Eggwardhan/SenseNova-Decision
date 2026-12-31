@@ -137,14 +137,157 @@ def build_bucket_mask_and_readout(
     }
 
 
+_MODULE_TREE_CHILD_ATTRS: tuple[str, ...] = (
+    "model",
+    "language_model",
+    "visual",
+    "layers",
+    "mlp",
+    "self_attn",
+    "linear_attn",
+    "input_layernorm",
+    "post_attention_layernorm",
+    "norm",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "gate_up_proj",
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "qkv_proj",
+    "in_proj_qkv",
+    "in_proj_z",
+    "in_proj_qkvz",
+)
+
+
+def _is_traversable_node(obj: Any) -> bool:
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, dict)):
+        return False
+    if hasattr(obj, "ndim") and not hasattr(obj, "modules"):
+        return False
+    return True
+
+
+def iter_module_tree(root: Any) -> list[Any]:
+    """Return all unique modules and wrapper containers reachable from ``root``.
+
+    Traverses both PyTorch ``nn.Module.modules()`` hierarchies and structural
+    model attributes (including plain-Python wrappers or ``layers`` lists) so
+    shared layers or submodules cannot bypass ownership tagging or guards.
+    """
+    if not _is_traversable_node(root):
+        return []
+    visited: set[int] = set()
+    result: list[Any] = []
+    queue: list[Any] = []
+
+    def _enqueue(node: Any) -> None:
+        if not _is_traversable_node(node):
+            return
+        nid = id(node)
+        if nid not in visited:
+            visited.add(nid)
+            queue.append(node)
+
+    if isinstance(root, (list, tuple)):
+        for item in root:
+            _enqueue(item)
+    else:
+        _enqueue(root)
+
+    idx = 0
+    while idx < len(queue):
+        curr = queue[idx]
+        idx += 1
+        result.append(curr)
+
+        modules_fn = getattr(curr, "modules", None)
+        if callable(modules_fn):
+            try:
+                for sub in modules_fn():
+                    _enqueue(sub)
+            except Exception:
+                pass
+
+        for attr in _MODULE_TREE_CHILD_ATTRS:
+            try:
+                child = getattr(curr, attr, None)
+            except Exception:
+                continue
+            if child is None:
+                continue
+            if attr == "layers" and not isinstance(child, (str, bytes, dict)):
+                if not isinstance(child, (list, tuple)):
+                    _enqueue(child)
+                if hasattr(child, "__iter__") and not hasattr(child, "ndim"):
+                    try:
+                        for layer in child:
+                            _enqueue(layer)
+                    except Exception:
+                        pass
+            else:
+                _enqueue(child)
+
+    return result
+
+
+def iter_module_tree_owners(
+    root: Any,
+    attr_name: str,
+    *,
+    recurse: bool = True,
+) -> list[Any]:
+    """Collect deduplicated live owners tagged under ``attr_name`` across ``root``."""
+    nodes = iter_module_tree(root) if recurse else ([root] if root is not None else [])
+    owners: dict[int, Any] = {}
+    for node in nodes:
+        raw = getattr(node, attr_name, None)
+        if raw is None:
+            continue
+        if isinstance(raw, (list, tuple, set)):
+            for item in list(raw):
+                target = item() if isinstance(item, weakref.ReferenceType) else item
+                if target is not None:
+                    owners[id(target)] = target
+        elif isinstance(raw, weakref.WeakSet):
+            for item in list(raw):
+                if item is not None:
+                    owners[id(item)] = item
+        else:
+            target = (
+                raw()
+                if isinstance(raw, weakref.ReferenceType)
+                else (raw() if callable(raw) else raw)
+            )
+            if target is not None:
+                owners[id(target)] = target
+    return list(owners.values())
+
+
+def is_graph_runner_active_or_captured(runner: Any) -> bool:
+    """Return True when a graph runner is enabled or still holds captured bucket slots."""
+    if runner is None:
+        return False
+    if getattr(runner, "_slots", None):
+        return True
+    stats = getattr(runner, "stats", None)
+    if stats is not None and (
+        getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
+    ):
+        return True
+    return False
+
+
 def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
-    """Attach a weak reference to ``owner`` across ``root`` and all descendant modules."""
+    """Attach a weak reference to ``owner`` across ``root`` and all reachable submodules."""
     try:
         ref = weakref.ref(owner)
     except TypeError:
         return
-    modules = root.modules() if hasattr(root, "modules") else (root,)
-    for mod in modules:
+    for mod in iter_module_tree(root):
         existing = getattr(mod, attr_name, None)
         live_refs: list[weakref.ReferenceType[Any]] = []
         already_present = False
@@ -164,13 +307,15 @@ def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
                 live_refs.append(existing)
         if not already_present:
             live_refs.append(ref)
-        setattr(mod, attr_name, live_refs)
+        try:
+            setattr(mod, attr_name, live_refs)
+        except (AttributeError, TypeError):
+            continue
 
 
 def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
-    """Remove ``owner`` weak reference from ``root`` and descendants, deleting ``attr_name`` when empty."""
-    modules = root.modules() if hasattr(root, "modules") else (root,)
-    for mod in modules:
+    """Remove ``owner`` weak reference from ``root`` and reachable submodules, deleting ``attr_name`` when empty."""
+    for mod in iter_module_tree(root):
         existing = getattr(mod, attr_name, None)
         if existing is None:
             continue
@@ -181,7 +326,10 @@ def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
                 if target is not None and target is not owner:
                     remaining.append(item)
             if remaining:
-                setattr(mod, attr_name, remaining)
+                try:
+                    setattr(mod, attr_name, remaining)
+                except (AttributeError, TypeError):
+                    pass
             else:
                 try:
                     delattr(mod, attr_name)

@@ -419,6 +419,8 @@ class BucketedCUDAGraphRunner:
         """Invalidate all captured bucket slots and re-evaluate eligibility after weight/device changes."""
         with self._lock:
             self._configure_eligibility_locked(warn_expandable=False)
+            if self.qwen_model is not None:
+                tag_module_tree_owner(self.qwen_model, "_sensenova_graph_runner_ref", self)
 
     def close(self) -> None:
         with self._lock:
@@ -428,6 +430,8 @@ class BucketedCUDAGraphRunner:
                 slot.close()
             self._slots.clear()
             self.stats.captured_buckets.clear()
+            self.stats.enabled = False
+            self.stats.disabled_reason = "closed"
             self.graph_pool = None
             self.language_model = None
             self.qwen_model = None
