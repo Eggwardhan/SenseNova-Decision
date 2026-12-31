@@ -53,6 +53,7 @@ from .fast_runtime import (
 from .fast_runtime.constants import (
     clear_module_tree_owner,
     is_graph_runner_reserved,
+    iter_module_tree,
     iter_module_tree_owners,
     tag_module_tree_owner,
 )
@@ -142,7 +143,7 @@ def _disabled_prefill(reason: str) -> dict:
 
 
 def _assert_model_available_for_predictor(model) -> None:
-    """Fail closed if ``model`` or any shared submodule is owned by an active Predictor or graph runner."""
+    """Reject runtime-owned or already quantized models before changing their state."""
     for pred in iter_module_tree_owners(model, "_sensenova_predictor_ref"):
         if not getattr(pred, "_closed", False):
             raise RuntimeError(
@@ -160,6 +161,12 @@ def _assert_model_available_for_predictor(model) -> None:
                 "Model or shared submodule already has an active or captured CUDA Graph runner. "
                 "Close the existing graph runner before creating a Predictor."
             )
+    # BF16 fusion also sets _quantization_active, and shared layers may lack a root flag.
+    if any(getattr(mod, "_is_quantized_linear", False) for mod in iter_module_tree(model)):
+        raise RuntimeError(
+            "The model contains already quantized linear layers. Reload the original weights "
+            "and pass quantization=... to load_model() or Predictor() at construction."
+        )
 
 
 class Predictor:

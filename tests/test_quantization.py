@@ -834,6 +834,72 @@ class SMBackendRegistryAndR1RegressionTests(unittest.TestCase):
 
 class ReviewSafetyGuardsTests(unittest.TestCase):
     @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_predictor_rejects_prequantized_layers_before_initialization(self):
+        import sensenova_decision.inference as inference
+        from sensenova_decision.fast_runtime.constants import iter_module_tree_owners
+
+        def weight_state(model):
+            return {k: (v.data_ptr(), v.dtype, v._version) for k, v in model.state_dict().items()}
+
+        def assert_rejected(model):
+            self.assertTrue(any(is_quantized_linear(m) for m in model.modules()))
+            modules = dict(model.named_modules())
+            weights = weight_state(model)
+            quant_owners = iter_module_tree_owners(model, "_sensenova_quant_owner_ref")
+            with (
+                patch.object(inference, "_infer_model_device", wraps=inference._infer_model_device) as infer_device,
+                self.assertRaisesRegex(RuntimeError, "already quantized.*[Rr]eload.*quantization="),
+            ):
+                inference.Predictor(model, object())
+            infer_device.assert_not_called()
+            self.assertEqual(dict(model.named_modules()), modules)
+            self.assertEqual(weight_state(model), weights)
+            self.assertIsNone(model._graph_runner)
+            self.assertFalse(iter_module_tree_owners(model, "_sensenova_predictor_ref"))
+            self.assertFalse(iter_module_tree_owners(model, "_sensenova_graph_runner_ref"))
+            self.assertEqual(iter_module_tree_owners(model, "_sensenova_quant_owner_ref"), quant_owners)
+
+        caps = {"sm": [12, 0], "fp8_supported": True, "nvfp4_supported": True}
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=caps,
+        ):
+            for mode in ("fp8", "nvfp4", "nvfp4_fp8down"):
+                for fused in (False, True):
+                    with self.subTest(mode=mode, fused=fused):
+                        model = _build_aligned_decision_model().bfloat16()
+                        apply_quantization(model, mode=mode, fuse_projections=fused)
+                        assert_rejected(model)
+
+            model = _build_aligned_decision_model().bfloat16()
+            with inference.Predictor(model, object(), quantization="fp8") as pred:
+                self.assertTrue(pred.quantization["enabled"])
+            assert_rejected(model)
+
+            sibling = _build_aligned_decision_model().bfloat16()
+            shared = model.model.language_model.layers[0].mlp.down_proj
+            sibling.model.language_model.layers[0].mlp.down_proj = shared
+            self.assertFalse(getattr(sibling, "_quantization_active", False))
+            assert_rejected(sibling)
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_predictor_accepts_reused_bf16_models_with_or_without_projection_fusion(self):
+        from sensenova_decision.inference import Predictor
+
+        for fused in (False, True):
+            with self.subTest(fused=fused):
+                model = _build_aligned_decision_model().bfloat16()
+                if fused:
+                    fuse_decision_model_projections(model)
+                    self.assertTrue(model._quantization_active)
+                self.assertFalse(any(is_quantized_linear(m) for m in model.modules()))
+                for _ in range(2):
+                    with Predictor(model, object()) as pred:
+                        self.assertEqual(pred.quantization["active_mode"], "none")
+                        self.assertIs(model._graph_runner, pred.graph_runner)
+                    self.assertIsNone(model._graph_runner)
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
     def test_init_only_guards_reject_prefill_captured_graphs_and_duplicate_quantization_losslessly(self):
         from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
         from sensenova_decision.fast_runtime.fused_ops import install_fast_prefill
