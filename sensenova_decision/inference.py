@@ -37,10 +37,11 @@ from .fast_runtime import (
 )
 from .fast_runtime.constants import (
     clear_module_tree_owner,
-    is_graph_runner_active_or_captured,
+    is_graph_runner_reserved,
     iter_module_tree_owners,
     tag_module_tree_owner,
 )
+from .fast_runtime.fused_ops import has_fast_prefill_installed
 from .model import DecisionModel
 from .processing import DecisionProcessor
 from .structured import MODEL, format_response
@@ -140,7 +141,7 @@ def _assert_model_available_for_predictor(model) -> None:
         if r is not None:
             runners.append(r)
     for runner in runners:
-        if is_graph_runner_active_or_captured(runner):
+        if is_graph_runner_reserved(runner):
             raise RuntimeError(
                 "Model or shared submodule already has an active or captured CUDA Graph runner. "
                 "Close the existing graph runner before creating a Predictor."
@@ -259,9 +260,8 @@ class Predictor:
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
         self._init_graph_runner: BucketedCUDAGraphRunner | None = None
-        prefill_was_installed = bool(getattr(self.model, "_fast_prefill_installed", False))
-        installed_prefill_here = False
-        tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
+        prefill_was_installed = has_fast_prefill_installed(self.model)
+        self._installed_prefill_here = False
 
         try:
             if self.fast_kernels and self.device.type == "cuda":
@@ -274,7 +274,7 @@ class Predictor:
                         quant_active or bool(getattr(self.model, "_quantization_active", False))
                     ),
                 )
-                installed_prefill_here = (not prefill_was_installed) and bool(
+                self._installed_prefill_here = (not prefill_was_installed) and bool(
                     self.prefill_fusion.get("installed", False)
                 )
             elif self.fast_kernels:
@@ -294,6 +294,8 @@ class Predictor:
                 self.fla_kernels = _disabled_fla_kernels("disabled_by_flag")
                 self.prefill_fusion = _disabled_prefill("disabled_by_flag")
 
+            tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
+
             qwen_backbone = getattr(self.model, "model", None)
             target_backbone = qwen_backbone if qwen_backbone is not None else self.model
             effective_graph_mode = self.cuda_graph_mode if qwen_backbone is not None else "off"
@@ -301,6 +303,7 @@ class Predictor:
                 target_backbone,
                 mode=effective_graph_mode,
                 configured_mode=self.configured_cuda_graph_mode,
+                _owner_predictor=self,
             )
             self._init_graph_runner = self.graph_runner
             self.model._graph_runner = self.graph_runner
@@ -310,17 +313,22 @@ class Predictor:
                 self.warmup_cuda_graphs()
         except BaseException:
             self.close()
-            if installed_prefill_here:
-                try:
-                    uninstall_fast_prefill(self.model)
-                except Exception:
-                    pass
             raise
 
+    def __enter__(self) -> "Predictor":
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Predictor is closed.")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def warmup_cuda_graphs(self, buckets=WARMUP_GRAPH_BUCKETS) -> dict:
-        if self.graph_runner is None:
-            return {"enabled": False}
         with self._predict_lock:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("Predictor is closed.")
+            if self.graph_runner is None:
+                return {"enabled": False}
             return self.graph_runner.warmup(buckets)
 
     def runtime_status(self) -> dict:
@@ -372,6 +380,12 @@ class Predictor:
                 if current_runner is not None and any(current_runner is r for r in owned_runners):
                     model._graph_runner = None
                 clear_module_tree_owner(model, "_sensenova_predictor_ref", self)
+                if getattr(self, "_installed_prefill_here", False):
+                    self._installed_prefill_here = False
+                    try:
+                        uninstall_fast_prefill(model)
+                    except Exception:
+                        pass
 
     @torch.inference_mode()
     @_memory_hint(loading=False)
@@ -383,6 +397,8 @@ class Predictor:
         resolved: ResolvedRoute | None = None,
     ) -> tuple[dict, dict]:
         """Run inference and atomically return ``(formatted_response, profile_meta)`` from one snapshot."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Predictor is closed.")
         if resolved is None:
             resolved = resolve_profile_and_route(
                 payload,
@@ -407,6 +423,8 @@ class Predictor:
         assert effective_profile is not None
 
         with self._predict_lock:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("Predictor is closed.")
             try:
                 encoded_questions = list(self.processor.encode(encode_payload))
             except InputValidationError:

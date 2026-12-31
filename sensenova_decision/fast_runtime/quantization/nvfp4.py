@@ -1216,6 +1216,8 @@ def apply_quantization(
         raise QuantizationCapabilityError("PyTorch is required to apply quantization")
 
     assert_model_ready_for_quantization(model)
+    if not hasattr(model, "named_modules") or not callable(getattr(model, "named_modules", None)):
+        raise TypeError("apply_quantization requires an nn.Module with named_modules().")
 
     target_device = _infer_device(model) if device is None else torch.device(device)
     cuda_available = False
@@ -1245,6 +1247,12 @@ def apply_quantization(
                 capabilities=capabilities,
             )
 
+        pre_head_audit = audit_protected_heads(model)
+        if not pre_head_audit["passed"]:
+            raise RuntimeError(
+                f"Protected head FP32 pre-flight audit failed: {pre_head_audit['violations']}"
+            )
+
         nvfp4_backend = resolve_nvfp4_backend(capabilities.get("sm"))
         nvfp4_linear_cls = (
             nvfp4_backend.linear_cls if nvfp4_backend is not None else BlackwellNVFP4Linear
@@ -1266,6 +1274,7 @@ def apply_quantization(
             if isinstance(mod, nn.Linear)
         ]
 
+        staged_replacements: list[tuple[str, Any, str]] = []
         with torch.no_grad():
             for qual_name, mod in candidates:
                 eligible, domain, skip_reason = is_quantizable_linear(
@@ -1289,6 +1298,9 @@ def apply_quantization(
                     vision_mode=pol.vision_mode,
                     nvfp4_linear_cls=nvfp4_linear_cls,
                 )
+                staged_replacements.append((qual_name, quant_mod, domain))
+
+            for qual_name, quant_mod, domain in staged_replacements:
                 _set_submodule(model, qual_name, quant_mod)
                 if domain == "vision":
                     vision_count += 1
@@ -1302,6 +1314,8 @@ def apply_quantization(
         setattr(model, "_quantization_active", True)
         tag_module_tree_owner(model, "_sensenova_quant_owner_ref", model)
 
+        del candidates
+        del staged_replacements
         gc.collect()
         if cuda_available:
             torch.cuda.empty_cache()

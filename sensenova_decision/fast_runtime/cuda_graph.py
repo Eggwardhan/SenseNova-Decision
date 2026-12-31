@@ -17,6 +17,8 @@ from .constants import (
     build_bucket_mask_and_readout,
     clear_module_tree_owner,
     has_expandable_segments,
+    is_graph_runner_reserved,
+    iter_module_tree_owners,
     resolve_cuda_graph_mode,
     select_bucket,
     tag_module_tree_owner,
@@ -304,6 +306,32 @@ class _GraphBucketSlot:
 class BucketedCUDAGraphRunner:
     """Discrete-bucket CUDA Graph runner with locked static-buffer replay."""
 
+    @staticmethod
+    def _assert_model_available_for_runner(
+        qwen_model: Any,
+        *,
+        resolved_mode: str,
+        owner_predictor: Any,
+    ) -> None:
+        for pred in iter_module_tree_owners(qwen_model, "_sensenova_predictor_ref"):
+            if pred is owner_predictor or getattr(pred, "_closed", False):
+                continue
+            raise RuntimeError(
+                "Model or shared submodule is already owned by an active Predictor. "
+                "Close the active Predictor before attaching a standalone BucketedCUDAGraphRunner."
+            )
+        if resolved_mode != "off":
+            runners = list(iter_module_tree_owners(qwen_model, "_sensenova_graph_runner_ref"))
+            direct = getattr(qwen_model, "_graph_runner", None)
+            if direct is not None:
+                runners.append(direct)
+            for runner in runners:
+                if is_graph_runner_reserved(runner):
+                    raise RuntimeError(
+                        "Model or shared submodule already has an unclosed BucketedCUDAGraphRunner. "
+                        "Close the existing graph runner before attaching another one."
+                    )
+
     def __init__(
         self,
         qwen_model: Any,
@@ -315,8 +343,15 @@ class BucketedCUDAGraphRunner:
         env: Mapping[str, str] | None = None,
         allow_cpu_simulation: bool = False,
         graph_factory: Callable[[], Any] | None = None,
+        _owner_predictor: Any = None,
     ) -> None:
         resolved_mode = resolve_cuda_graph_mode(mode, env=env)
+        if qwen_model is not None:
+            self._assert_model_available_for_runner(
+                qwen_model,
+                resolved_mode=resolved_mode,
+                owner_predictor=_owner_predictor,
+            )
         resolved_configured = (
             resolve_cuda_graph_mode(configured_mode, env={})
             if configured_mode is not None
@@ -329,6 +364,7 @@ class BucketedCUDAGraphRunner:
         self.allow_cpu_simulation = bool(allow_cpu_simulation)
         self._env = env
         self._graph_factory = graph_factory
+        self._closed = False
         self._lock = threading.RLock()
         self._slots: dict[int, _GraphBucketSlot] = {}
         self._bucket_failures: dict[int, int] = {}
@@ -372,6 +408,13 @@ class BucketedCUDAGraphRunner:
         if torch is None:
             self.stats.enabled = False
             self.stats.disabled_reason = "torch_unavailable"
+            return
+
+        if getattr(self.qwen_model, "training", False) or getattr(
+            self.language_model, "training", False
+        ):
+            self.stats.enabled = False
+            self.stats.disabled_reason = "training_mode"
             return
 
         if has_expandable_segments(env=self._env):
@@ -418,12 +461,15 @@ class BucketedCUDAGraphRunner:
     def reset(self) -> None:
         """Invalidate all captured bucket slots and re-evaluate eligibility after weight/device changes."""
         with self._lock:
+            if self._closed:
+                return
             self._configure_eligibility_locked(warn_expandable=False)
             if self.qwen_model is not None:
                 tag_module_tree_owner(self.qwen_model, "_sensenova_graph_runner_ref", self)
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             if self.qwen_model is not None:
                 clear_module_tree_owner(self.qwen_model, "_sensenova_graph_runner_ref", self)
             for slot in list(self._slots.values()):
@@ -511,6 +557,8 @@ class BucketedCUDAGraphRunner:
     def warmup(self, buckets: Sequence[int] = WARMUP_GRAPH_BUCKETS) -> dict[str, Any]:
         """Pre-capture configured buckets (used in ``auto`` mode before binding HTTP port)."""
         with self._lock:
+            if self._closed:
+                raise RuntimeError("BucketedCUDAGraphRunner is closed.")
             if not self.stats.enabled or torch is None:
                 return self.stats.to_dict()
             with torch.inference_mode():
@@ -575,16 +623,26 @@ class BucketedCUDAGraphRunner:
         readout_positions: Sequence[int] | None = None,
     ) -> Any:
         """Return ``(N, hidden_size)`` FP32 readout states (``N=1`` classification, ``N=4`` bbox)."""
-        input_ids = inputs["input_ids"]
-        batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
-
-        if batch_size == 1 and seq_len > 0:
-            _ = build_bucket_mask_and_readout(seq_len, max(seq_len, 1), readout_positions)
-
         with self._lock:
+            if self._closed:
+                raise RuntimeError("BucketedCUDAGraphRunner is closed.")
+
+            input_ids = inputs["input_ids"]
+            batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+
+            if batch_size == 1 and seq_len > 0:
+                _ = build_bucket_mask_and_readout(seq_len, max(seq_len, 1), readout_positions)
+
             embed_mod = self._resolve_embed_module()
-            if embed_mod is not None and (
-                embed_mod.weight.device != self.device or embed_mod.weight.dtype != self.dtype
+            if (
+                embed_mod is not None
+                and (embed_mod.weight.device != self.device or embed_mod.weight.dtype != self.dtype)
+            ) or (
+                self.stats.enabled
+                and (
+                    getattr(self.qwen_model, "training", False)
+                    or getattr(self.language_model, "training", False)
+                )
             ):
                 self._configure_eligibility_locked(warn_expandable=False)
 

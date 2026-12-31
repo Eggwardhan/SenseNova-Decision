@@ -17,16 +17,19 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import threading
 import types
-from typing import Any
+from typing import Any, Sequence
 import weakref
 
 from ..constants import (
     MAX_FUSED_SWIGLU_TOKENS,
     is_graph_runner_active_or_captured,
+    is_graph_runner_reserved,
     iter_module_tree,
     iter_module_tree_owners,
+    materialize_layers,
     tag_module_tree_owner,
 )
+from ..fused_ops import has_fast_prefill_installed
 
 try:
     import torch
@@ -313,7 +316,7 @@ def _fused_mlp_forward(self_mlp: Any, x: Any) -> Any:
     return down(apply_fused_swiglu(gu, width))
 
 
-def _resolve_decoder_layers(root_model: Any) -> Any:
+def _resolve_decoder_layers(root_model: Any) -> list[Any]:
     for cand in (
         getattr(getattr(root_model, "model", None), "language_model", None),
         getattr(root_model, "language_model", None),
@@ -321,8 +324,8 @@ def _resolve_decoder_layers(root_model: Any) -> Any:
         root_model,
     ):
         if cand is not None and hasattr(cand, "layers"):
-            return cand.layers
-    return ()
+            return materialize_layers(cand.layers)
+    return []
 
 
 def _can_fuse_linears(linears: tuple[Any, ...]) -> bool:
@@ -382,23 +385,18 @@ def clear_fusion_caches(root_model: Any) -> int:
 
 
 def _has_fast_prefill_installed(root_model: Any) -> bool:
-    for mod in iter_module_tree(root_model):
-        if (
-            getattr(mod, "_fast_prefill_installed", False)
-            or hasattr(mod, "packed_gate_up")
-            or "packed_gate_up" in getattr(mod, "_buffers", {})
-            or hasattr(mod, "_sensenova_orig_mlp_forward")
-            or hasattr(mod, "_sensenova_orig_rmsnorm_forward")
-        ):
-            return True
-    return False
+    return has_fast_prefill_installed(root_model)
 
 
 def _is_graph_runner_active_or_captured(runner: Any) -> bool:
     return is_graph_runner_active_or_captured(runner)
 
 
-def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], list[Any]]:
+def _collect_runtime_ownership(
+    root_model: Any,
+    *,
+    extra_nodes: Sequence[Any] = (),
+) -> tuple[list[Any], list[Any], list[Any]]:
     """Collect related root models, attached graph runners, and active Predictors for a module tree."""
     related_roots: dict[int, Any] = {id(root_model): root_model}
     related_runners: dict[int, Any] = {}
@@ -412,7 +410,8 @@ def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], l
         if runner is not None and id(runner) not in related_runners:
             related_runners[id(runner)] = runner
 
-    for mod in iter_module_tree(root_model):
+    tree_roots = [root_model, *extra_nodes] if extra_nodes else root_model
+    for mod in iter_module_tree(tree_roots):
         for pred in iter_module_tree_owners(mod, "_sensenova_predictor_ref", recurse=False):
             if not getattr(pred, "_closed", False):
                 active_predictors[id(pred)] = pred
@@ -442,18 +441,23 @@ def _collect_runtime_ownership(root_model: Any) -> tuple[list[Any], list[Any], l
 
 def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
     _, runners, _ = _collect_runtime_ownership(root_model)
-    return any(_is_graph_runner_active_or_captured(runner) for runner in runners)
+    return any(is_graph_runner_reserved(runner) for runner in runners)
 
 
-def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
-    for mod in iter_module_tree(root_model):
+def _has_existing_quantization_or_fusion(
+    root_model: Any,
+    *,
+    extra_nodes: Sequence[Any] = (),
+) -> bool:
+    tree_roots = [root_model, *extra_nodes] if extra_nodes else root_model
+    for mod in iter_module_tree(tree_roots):
         if (
             getattr(mod, "_quantization_active", False)
             or getattr(mod, "_is_quantized_linear", False)
             or isinstance(getattr(mod, "_cache", None), _SplitSliceCache)
         ):
             return True
-    for layer in _resolve_decoder_layers(root_model):
+    for layer in (*_resolve_decoder_layers(root_model), *extra_nodes):
         mlp = getattr(layer, "mlp", None)
         if mlp is not None and (
             hasattr(mlp, "gate_up_proj") or hasattr(mlp, "_orig_unfused_mlp_forward")
@@ -468,21 +472,34 @@ def _has_existing_quantization_or_fusion(root_model: Any) -> bool:
     return False
 
 
-def assert_model_ready_for_quantization(root_model: Any) -> None:
+def assert_model_ready_for_quantization(
+    root_model: Any,
+    *,
+    extra_nodes: Sequence[Any] = (),
+) -> None:
     """Fail closed before any in-place mutation if prefill, CUDA Graphs, quantization, or Predictor owns the tree."""
-    related_roots, related_runners, active_predictors = _collect_runtime_ownership(root_model)
-    if any(_has_fast_prefill_installed(obj) for obj in related_roots):
+    layers = _resolve_decoder_layers(root_model)
+    all_extra = (*extra_nodes, *layers) if (extra_nodes or layers) else ()
+    related_roots, related_runners, active_predictors = _collect_runtime_ownership(
+        root_model,
+        extra_nodes=all_extra,
+    )
+    if any(_has_fast_prefill_installed(obj) for obj in related_roots) or (
+        bool(all_extra) and _has_fast_prefill_installed(all_extra)
+    ):
         raise RuntimeError(
             "Quantization must be applied at model initialization before installing fast prefill "
             "optimizations (install_fast_prefill). Uninstall fast prefill or pass quantization=... "
             "to load_model()/Predictor() instead."
         )
-    if any(_is_graph_runner_active_or_captured(runner) for runner in related_runners):
+    if any(is_graph_runner_reserved(runner) for runner in related_runners):
         raise RuntimeError(
             "Quantization must be applied at model initialization before attaching or capturing "
             "CUDA Graphs. Pass quantization=... to load_model()/Predictor() instead."
         )
-    if any(_has_existing_quantization_or_fusion(obj) for obj in related_roots):
+    if any(_has_existing_quantization_or_fusion(obj) for obj in related_roots) or (
+        bool(all_extra) and _has_existing_quantization_or_fusion(root_model, extra_nodes=all_extra)
+    ):
         raise RuntimeError(
             "Model has already been quantized or projection-fused; duplicate in-place quantization "
             "is not supported."
@@ -505,10 +522,10 @@ def fuse_decision_model_projections(
     if torch is None or nn is None:
         return FusionSummary()
 
-    assert_model_ready_for_quantization(root_model)
+    layers = _resolve_decoder_layers(root_model)
+    assert_model_ready_for_quantization(root_model, extra_nodes=layers)
 
     summary = FusionSummary()
-    layers = _resolve_decoder_layers(root_model)
 
     with torch.no_grad():
         for layer in layers:
@@ -599,7 +616,12 @@ def fuse_decision_model_projections(
                         summary.gdn_qkvz_fused += 1
 
     if summary.total_launches_saved > 0:
-        setattr(root_model, "_quantization_active", True)
+        try:
+            setattr(root_model, "_quantization_active", True)
+        except (AttributeError, TypeError):
+            pass
         tag_module_tree_owner(root_model, "_sensenova_quant_owner_ref", root_model)
+        if layers:
+            tag_module_tree_owner(layers, "_sensenova_quant_owner_ref", root_model)
 
     return summary

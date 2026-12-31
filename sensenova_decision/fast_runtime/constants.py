@@ -142,6 +142,7 @@ _MODULE_TREE_CHILD_ATTRS: tuple[str, ...] = (
     "language_model",
     "visual",
     "layers",
+    "blocks",
     "mlp",
     "self_attn",
     "linear_attn",
@@ -163,10 +164,55 @@ _MODULE_TREE_CHILD_ATTRS: tuple[str, ...] = (
 )
 
 
-def _is_traversable_node(obj: Any) -> bool:
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes, dict)):
+_BUILTIN_CONTAINER_TYPES = (list, tuple, set, frozenset, dict)
+
+
+def _is_tensor_or_array(obj: Any) -> bool:
+    if hasattr(obj, "data_ptr") and callable(getattr(obj, "data_ptr", None)):
+        return True
+    mod_name = getattr(type(obj), "__module__", "") or ""
+    if mod_name == "numpy" or mod_name.startswith("numpy."):
+        return hasattr(obj, "ndim")
+    if (mod_name == "torch" or mod_name.startswith("torch.")) and not hasattr(obj, "modules"):
+        return hasattr(obj, "ndim")
+    return False
+
+
+def _is_single_pass_iterator(obj: Any) -> bool:
+    if isinstance(obj, (list, tuple, set, frozenset, dict, Mapping, Sequence)):
         return False
-    if hasattr(obj, "ndim") and not hasattr(obj, "modules"):
+    if hasattr(obj, "modules"):
+        return False
+    if callable(getattr(obj, "__iter__", None)) and callable(getattr(obj, "__next__", None)):
+        try:
+            return iter(obj) is obj
+        except Exception:
+            return True
+    return False
+
+
+def materialize_layers(layers: Any) -> list[Any]:
+    """Materialize a ``layers`` collection into a concrete list, rejecting single-pass iterators."""
+    if layers is None:
+        return []
+    if _is_single_pass_iterator(layers):
+        raise TypeError(
+            "Single-pass iterators/generators are not supported for model layers; "
+            "provide a reusable Sequence or Mapping (e.g. nn.ModuleList or list)."
+        )
+    if isinstance(layers, (str, bytes, bytearray, memoryview)):
+        return []
+    if isinstance(layers, Mapping):
+        return list(layers)
+    if hasattr(layers, "__iter__") and not _is_tensor_or_array(layers):
+        return list(layers)
+    return []
+
+
+def _is_traversable_node(obj: Any) -> bool:
+    if obj is None or isinstance(obj, (bool, int, float, complex, str, bytes, bytearray, memoryview)):
+        return False
+    if _is_tensor_or_array(obj):
         return False
     return True
 
@@ -175,8 +221,9 @@ def iter_module_tree(root: Any) -> list[Any]:
     """Return all unique modules and wrapper containers reachable from ``root``.
 
     Traverses both PyTorch ``nn.Module.modules()`` hierarchies and structural
-    model attributes (including plain-Python wrappers or ``layers`` lists) so
-    shared layers or submodules cannot bypass ownership tagging or guards.
+    model attributes (including plain-Python wrappers, ``dict``/``Mapping``
+    containers, and ``layers``/``blocks`` collections) without consuming
+    single-pass iterators so shared submodules cannot bypass ownership guards.
     """
     if not _is_traversable_node(root):
         return []
@@ -185,24 +232,35 @@ def iter_module_tree(root: Any) -> list[Any]:
     queue: list[Any] = []
 
     def _enqueue(node: Any) -> None:
-        if not _is_traversable_node(node):
+        if not _is_traversable_node(node) or _is_single_pass_iterator(node):
             return
         nid = id(node)
         if nid not in visited:
             visited.add(nid)
             queue.append(node)
 
-    if isinstance(root, (list, tuple)):
-        for item in root:
-            _enqueue(item)
-    else:
-        _enqueue(root)
+    _enqueue(root)
 
     idx = 0
     while idx < len(queue):
         curr = queue[idx]
         idx += 1
-        result.append(curr)
+        if type(curr) not in _BUILTIN_CONTAINER_TYPES:
+            result.append(curr)
+
+        if isinstance(curr, Mapping):
+            try:
+                for k, v in curr.items():
+                    _enqueue(k)
+                    _enqueue(v)
+            except Exception:
+                pass
+        elif isinstance(curr, (list, tuple, set, frozenset)):
+            for item in curr:
+                _enqueue(item)
+
+        if type(curr) in _BUILTIN_CONTAINER_TYPES:
+            continue
 
         modules_fn = getattr(curr, "modules", None)
         if callable(modules_fn):
@@ -217,19 +275,20 @@ def iter_module_tree(root: Any) -> list[Any]:
                 child = getattr(curr, attr, None)
             except Exception:
                 continue
-            if child is None:
+            if child is None or _is_single_pass_iterator(child):
                 continue
-            if attr == "layers" and not isinstance(child, (str, bytes, dict)):
-                if not isinstance(child, (list, tuple)):
-                    _enqueue(child)
-                if hasattr(child, "__iter__") and not hasattr(child, "ndim"):
-                    try:
-                        for layer in child:
-                            _enqueue(layer)
-                    except Exception:
-                        pass
-            else:
-                _enqueue(child)
+            _enqueue(child)
+            if (
+                attr in ("layers", "blocks")
+                and not isinstance(child, (str, bytes, bytearray, memoryview, Mapping, list, tuple, set, frozenset))
+                and hasattr(child, "__iter__")
+                and not _is_tensor_or_array(child)
+            ):
+                try:
+                    for item in child:
+                        _enqueue(item)
+                except Exception:
+                    pass
 
     return result
 
@@ -257,11 +316,7 @@ def iter_module_tree_owners(
                 if item is not None:
                     owners[id(item)] = item
         else:
-            target = (
-                raw()
-                if isinstance(raw, weakref.ReferenceType)
-                else (raw() if callable(raw) else raw)
-            )
+            target = raw() if isinstance(raw, weakref.ReferenceType) else raw
             if target is not None:
                 owners[id(target)] = target
     return list(owners.values())
@@ -277,6 +332,18 @@ def is_graph_runner_active_or_captured(runner: Any) -> bool:
     if stats is not None and (
         getattr(stats, "captured_buckets", None) or getattr(stats, "enabled", False)
     ):
+        return True
+    return False
+
+
+def is_graph_runner_reserved(runner: Any) -> bool:
+    """Return True when a graph runner is active, holds slots, or is unclosed with mode != 'off'."""
+    if runner is None or getattr(runner, "_closed", False):
+        return False
+    if is_graph_runner_active_or_captured(runner):
+        return True
+    stats = getattr(runner, "stats", None)
+    if stats is not None and getattr(stats, "mode", "off") != "off":
         return True
     return False
 
@@ -320,9 +387,9 @@ def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
         if existing is None:
             continue
         if isinstance(existing, list):
-            remaining: list[weakref.ReferenceType[Any]] = []
+            remaining: list[Any] = []
             for item in existing:
-                target = item() if isinstance(item, weakref.ReferenceType) else None
+                target = item() if isinstance(item, weakref.ReferenceType) else item
                 if target is not None and target is not owner:
                     remaining.append(item)
             if remaining:
@@ -336,7 +403,7 @@ def clear_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:
                 except AttributeError:
                     pass
         else:
-            target = existing() if callable(existing) else existing
+            target = existing() if isinstance(existing, weakref.ReferenceType) else existing
             if target is None or target is owner:
                 try:
                     delattr(mod, attr_name)

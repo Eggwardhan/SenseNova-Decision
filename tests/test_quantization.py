@@ -878,6 +878,8 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
         # Case A: Fast prefill already installed -> rejected with zero mutation, Predictor stays healthy
         model_prefill = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
         model_prefill.eval()
+        prefill_info = install_fast_prefill(model_prefill, allow_cpu_for_testing=True)
+        self.assertTrue(prefill_info["installed"])
         pred_prefill = Predictor(
             model_prefill,
             _StubProcessor(),
@@ -886,8 +888,6 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
             quantization="none",
         )
         try:
-            prefill_info = install_fast_prefill(model_prefill, allow_cpu_for_testing=True)
-            self.assertTrue(prefill_info["installed"])
             baseline_out = pred_prefill.predict(payload)
 
             with patch(
@@ -935,6 +935,7 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
                 mode="lazy",
                 buckets=(16, 32),
                 allow_cpu_simulation=True,
+                _owner_predictor=pred_graph,
             )
             pred_graph.graph_runner = runner
             model_graph._graph_runner = runner
@@ -1595,6 +1596,7 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
                 mode="lazy",
                 buckets=(16, 32),
                 allow_cpu_simulation=True,
+                _owner_predictor=pred_graph,
             )
             pred_graph.graph_runner = runner
             model_graph._graph_runner = runner
@@ -2237,6 +2239,7 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
                 mode="lazy",
                 buckets=(16, 32),
                 allow_cpu_simulation=True,
+                _owner_predictor=pred1,
             )
             pred1.graph_runner = runner1
             model._graph_runner = runner1
@@ -2468,6 +2471,423 @@ class ReviewSafetyGuardsTests(unittest.TestCase):
         self.assertEqual(norm_only["ffn_layers"], 0)
         self.assertGreater(norm_only["norm_modules"], 0)
         uninstall_fast_prefill(model_q)
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_exotic_containers_iterator_safety_and_direct_owner_refs(self):
+        from types import SimpleNamespace
+        from sensenova_decision.fast_runtime.constants import (
+            clear_module_tree_owner,
+            iter_module_tree,
+            iter_module_tree_owners,
+        )
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.fused_ops import (
+            install_fast_prefill,
+            uninstall_fast_prefill,
+        )
+        from sensenova_decision.fast_runtime.quantization.fusion import (
+            assert_model_ready_for_quantization,
+            fuse_decision_model_projections,
+        )
+
+        class _AttrDict(dict):
+            def __getattr__(self, name):
+                try:
+                    return self[name]
+                except KeyError as exc:
+                    raise AttributeError(name) from exc
+
+        class _NdimWrapper:
+            ndim = 1
+
+            def __init__(self, layers):
+                self.layers = layers
+
+        model_a = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_a.eval()
+        runner_a = BucketedCUDAGraphRunner(
+            model_a.model,
+            mode="lazy",
+            buckets=(16, 32),
+            allow_cpu_simulation=True,
+        )
+        try:
+            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            _ = runner_a.forward_readout(
+                {"input_ids": ids, "attention_mask": torch.ones_like(ids)},
+                None,
+            )
+            shared_layer = model_a.model.language_model.layers[0]
+            shared_vis_block = model_a.model.visual.blocks[0]
+            shared_mod_ids = {name: id(m) for name, m in shared_layer.named_modules()}
+
+            # 1. Dict-keyed, dict-valued, AttrDict, .ndim wrapper, nested list, and visual.blocks
+            exotic_targets = [
+                ("dict_keyed_layers", SimpleNamespace(layers={shared_layer: 1})),
+                ("dict_valued_layers", SimpleNamespace(layers={"0": shared_layer})),
+                ("attr_dict_wrapper", _AttrDict(layers=[shared_layer])),
+                ("ndim_wrapper", _NdimWrapper([shared_layer])),
+                ("nested_list_layers", SimpleNamespace(layers=[[shared_layer]])),
+                ("visual_blocks_wrapper", SimpleNamespace(visual=SimpleNamespace(blocks=[shared_vis_block]))),
+            ]
+            for label, target in exotic_targets:
+                with self.subTest(exotic=label):
+                    tree_ids = {id(n) for n in iter_module_tree(target)}
+                    expected_node = shared_vis_block if label == "visual_blocks_wrapper" else shared_layer
+                    self.assertIn(id(expected_node), tree_ids)
+                    with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                        assert_model_ready_for_quantization(target)
+                    with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                        fuse_decision_model_projections(target)
+                    with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                        install_fast_prefill(target, allow_cpu_for_testing=True)
+                    with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                        uninstall_fast_prefill(target)
+
+            self.assertEqual(
+                {name: id(m) for name, m in shared_layer.named_modules()},
+                shared_mod_ids,
+            )
+        finally:
+            runner_a.close()
+
+        # 2. Single-pass iterators / generators are rejected cleanly without exhaustion
+        fresh_model = _build_aligned_decision_model(layer_types=("full_attention",))
+        fresh_model.eval()
+        fresh_layer = fresh_model.model.language_model.layers[0]
+        for label, make_iter in (
+            ("list_iterator", lambda: iter([fresh_layer])),
+            ("generator", lambda: (x for x in (fresh_layer,))),
+        ):
+            with self.subTest(iterator=label):
+                w = SimpleNamespace(layers=make_iter())
+                _ = iter_module_tree(w)  # must not exhaust w.layers
+                with self.assertRaises(TypeError):
+                    assert_model_ready_for_quantization(w)
+                with self.assertRaises(TypeError):
+                    fuse_decision_model_projections(w)
+                with self.assertRaises(TypeError):
+                    install_fast_prefill(w, allow_cpu_for_testing=True)
+                with self.assertRaises(TypeError):
+                    uninstall_fast_prefill(w)
+                self.assertEqual(list(w.layers), [fresh_layer])
+
+        # 3. Direct strong nn.Module reference in owner tags never triggers forward()
+        forward_called = [False]
+
+        class _StrictOwnerModule(nn.Module):
+            def forward(self, x):
+                forward_called[0] = True
+                return x
+
+        owner_mod = _StrictOwnerModule()
+        leaf = fresh_layer.self_attn
+        leaf._test_direct_owner_ref = owner_mod
+        self.assertEqual(iter_module_tree_owners(leaf, "_test_direct_owner_ref"), [owner_mod])
+        clear_module_tree_owner(leaf, "_test_direct_owner_ref", owner_mod)
+        self.assertFalse(hasattr(leaf, "_test_direct_owner_ref"))
+        self.assertFalse(forward_called[0])
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_runner_ownership_symmetry_dormant_cpu_and_use_after_close(self):
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.fused_ops import (
+            install_fast_prefill,
+            uninstall_fast_prefill,
+        )
+        from sensenova_decision.fast_runtime.quantization.fusion import (
+            fuse_decision_model_projections,
+        )
+        from sensenova_decision.inference import Predictor
+        from sensenova_decision.processing import EncodedQuestion
+
+        class _StubProc:
+            def encode(self, payload):
+                input_ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+                attention_mask = torch.ones_like(input_ids)
+                for qid in payload["questions"]:
+                    yield (
+                        qid,
+                        EncodedQuestion(
+                            kind="choice",
+                            keys=("a", "b"),
+                            inputs={"input_ids": input_ids, "attention_mask": attention_mask},
+                            positions=None,
+                            duration=None,
+                        ),
+                    )
+
+        payload = {
+            "state": "symmetry test",
+            "questions": {
+                "q1": {"type": "choice", "instructions": "Pick", "criteria": {"a": "A", "b": "B"}}
+            },
+        }
+        fake_fp8_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": [8, 9],
+            "triton_available": True,
+            "fp4_dtype_available": False,
+            "fp8_dtype_available": True,
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {"fp8": "ok:mock"},
+        }
+
+        # 1. Standalone BucketedCUDAGraphRunner cannot attach onto an active Predictor's model
+        model = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model.eval()
+        with Predictor(
+            model,
+            _StubProc(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        ) as pred1:
+            with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                BucketedCUDAGraphRunner(model.model, mode="lazy", allow_cpu_simulation=True)
+            with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                BucketedCUDAGraphRunner(model.model, mode="off")
+            # Active Predictor with cuda_graph="off" also blocks external prefill install/uninstall on root
+            with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                install_fast_prefill(model, allow_cpu_for_testing=True)
+            with self.assertRaisesRegex(RuntimeError, "active Predictor"):
+                uninstall_fast_prefill(model)
+            out1 = pred1.predict(payload)
+            self.assertIn("q1", out1["answers"])
+
+        # 2. Predictor use-after-close raises RuntimeError and cannot race a new Predictor
+        pred2 = Predictor(
+            model,
+            _StubProc(),
+            fast_kernels=False,
+            cuda_graph="off",
+            quantization="none",
+        )
+        try:
+            with self.assertRaisesRegex(RuntimeError, "Predictor is closed"):
+                pred1.predict(payload)
+            with self.assertRaisesRegex(RuntimeError, "Predictor is closed"):
+                pred1.predict_with_meta(payload)
+            with self.assertRaisesRegex(RuntimeError, "Predictor is closed"):
+                pred1.warmup_cuda_graphs()
+            with self.assertRaisesRegex(RuntimeError, "Predictor is closed"):
+                pred1.__enter__()
+            self.assertIn("q1", pred2.predict(payload)["answers"])
+        finally:
+            pred2.close()
+
+        # 3. Dormant CPU runner (mode="lazy", enabled=False) blocks Predictor & 2nd runner until closed
+        dormant = BucketedCUDAGraphRunner(model.model, mode="lazy", buckets=(16, 32))
+        self.assertFalse(dormant.stats.enabled)
+        self.assertEqual(dormant.stats.disabled_reason, "device_cpu")
+        try:
+            with self.assertRaisesRegex(RuntimeError, "CUDA Graph runner"):
+                Predictor(model, _StubProc(), fast_kernels=False, cuda_graph="off", quantization="none")
+            with self.assertRaisesRegex(RuntimeError, "unclosed BucketedCUDAGraphRunner"):
+                BucketedCUDAGraphRunner(model.model, mode="lazy", buckets=(16, 32))
+            with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                fuse_decision_model_projections(model)
+            with self.assertRaisesRegex(RuntimeError, "CUDA Graph"):
+                install_fast_prefill(model, allow_cpu_for_testing=True)
+        finally:
+            dormant.close()
+
+        # Closed runner stays closed on reset() and rejects warmup()/forward_readout()
+        dormant.reset()
+        self.assertFalse(dormant.stats.enabled)
+        self.assertEqual(dormant.stats.disabled_reason, "closed")
+        with self.assertRaisesRegex(RuntimeError, "BucketedCUDAGraphRunner is closed"):
+            dormant.warmup((16,))
+        with self.assertRaisesRegex(RuntimeError, "BucketedCUDAGraphRunner is closed"):
+            dormant.forward_readout({"input_ids": torch.tensor([[1, 2]])}, None)
+
+        # 4. Cross-level uninstall_fast_prefill clears owner tags in both directions
+        model_x = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_x.eval()
+        self.assertTrue(install_fast_prefill(model_x, allow_cpu_for_testing=True)["installed"])
+        uninstall_fast_prefill(model_x.model)
+        self.assertFalse(getattr(model_x, "_fast_prefill_installed", False))
+        self.assertTrue(install_fast_prefill(model_x.model.language_model, allow_cpu_for_testing=True)["installed"])
+        uninstall_fast_prefill(model_x)
+        self.assertFalse(getattr(model_x.model.language_model, "_fast_prefill_installed", False))
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=fake_fp8_caps,
+        ):
+            rep_x = apply_quantization(model_x, mode="fp8", device="cpu")
+        self.assertTrue(rep_x.enabled)
+
+        # 5. Predictor.close() uninstalls prefill installed during Predictor.__init__, enabling re-wrap with quant
+        model_rewrap = _build_aligned_decision_model(layer_types=("full_attention", "full_attention"))
+        model_rewrap.eval()
+        import sensenova_decision.inference as inf_mod
+
+        def _fake_install_on_cuda(root_model, **kwargs):
+            return install_fast_prefill(root_model, allow_cpu_for_testing=True, **kwargs)
+
+        with (
+            patch.object(inf_mod, "_infer_model_device", return_value=torch.device("cuda:0")),
+            patch.object(
+                inf_mod,
+                "probe_linear_attention_fast_path",
+                return_value={"fast_path_ready": False, "reason": "mock"},
+            ),
+            patch.object(
+                inf_mod,
+                "configure_fla_kernels",
+                return_value={"reason": "mock", "lease_id": None, "selected_entries": 0, "pinned_entries": 0, "pinned_kernels": []},
+            ),
+            patch.object(inf_mod, "install_fast_prefill", side_effect=_fake_install_on_cuda),
+        ):
+            pred_pf = Predictor(
+                model_rewrap,
+                _StubProc(),
+                fast_kernels=True,
+                cuda_graph="off",
+                quantization="none",
+            )
+            self.assertTrue(pred_pf.prefill_fusion["installed"])
+            pred_pf.close()
+        self.assertFalse(getattr(model_rewrap, "_fast_prefill_installed", False))
+        with patch(
+            "sensenova_decision.fast_runtime.quantization.nvfp4.probe_quantization_capabilities",
+            return_value=fake_fp8_caps,
+        ):
+            pred_q = Predictor(
+                model_rewrap,
+                _StubProc(),
+                fast_kernels=False,
+                cuda_graph="off",
+                quantization="fp8",
+            )
+            try:
+                self.assertTrue(pred_q.quantization["enabled"])
+            finally:
+                pred_q.close()
+
+    @unittest.skipUnless(HAS_TORCH and HAS_TRANSFORMERS, "PyTorch and transformers are required")
+    def test_apply_quantization_atomicity_and_model_train_lifecycle(self):
+        from types import SimpleNamespace
+        from sensenova_decision.fast_runtime.cuda_graph import BucketedCUDAGraphRunner
+        from sensenova_decision.fast_runtime.quantization import nvfp4 as nv_mod
+        from sensenova_decision.fast_runtime.quantization.fusion import (
+            fuse_decision_model_projections,
+        )
+
+        fake_fp8_caps = {
+            "device": "cpu",
+            "cuda_available": False,
+            "sm": [8, 9],
+            "triton_available": True,
+            "fp4_dtype_available": False,
+            "fp8_dtype_available": True,
+            "nvfp4_supported": False,
+            "fp8_supported": True,
+            "details": {"fp8": "ok:mock"},
+        }
+
+        # 1. Plain wrapper without named_modules raises TypeError BEFORE projection fusion
+        m_wrap = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_wrap.eval()
+        fresh_layer = m_wrap.model.language_model.layers[0]
+        ns = SimpleNamespace(layers=[fresh_layer])
+        with patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps):
+            with self.assertRaises(TypeError):
+                apply_quantization(ns, mode="fp8", device="cpu")
+        self.assertTrue(hasattr(fresh_layer.mlp, "gate_proj"))
+        self.assertFalse(hasattr(fresh_layer.mlp, "gate_up_proj"))
+        self.assertFalse(getattr(ns, "_quantization_active", False))
+
+        # 2. Bare submodule (no protected heads) fails pre-flight audit BEFORE fusion or linear swaps
+        mod_ids_before = {name: id(m) for name, m in fresh_layer.named_modules()}
+        with patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps):
+            with self.assertRaisesRegex(RuntimeError, "pre-flight audit failed"):
+                apply_quantization(fresh_layer, mode="fp8", device="cpu")
+        self.assertEqual({name: id(m) for name, m in fresh_layer.named_modules()}, mod_ids_before)
+        self.assertTrue(hasattr(fresh_layer.mlp, "gate_proj"))
+        self.assertFalse(hasattr(fresh_layer.mlp, "gate_up_proj"))
+
+        # 3. Model with non-FP32 lm_head fails pre-flight audit BEFORE fusion or linear swaps
+        m_bad_head = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_bad_head.eval()
+        m_bad_head.lm_head.weight.data = m_bad_head.lm_head.weight.data.to(torch.bfloat16)
+        bad_ids_before = {name: id(m) for name, m in m_bad_head.named_modules()}
+        with patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps):
+            with self.assertRaisesRegex(RuntimeError, "pre-flight audit failed"):
+                apply_quantization(m_bad_head, mode="fp8", device="cpu")
+        self.assertEqual({name: id(m) for name, m in m_bad_head.named_modules()}, bad_ids_before)
+        self.assertFalse(hasattr(m_bad_head.model.language_model.layers[0].mlp, "gate_up_proj"))
+
+        # 4. Mid-build failure during staging leaves ZERO quantized linears swapped into the model
+        m_stage = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_stage.eval()
+        orig_build = nv_mod._build_quantized_linear
+        build_calls = [0]
+
+        def _fail_second_build(*args, **kwargs):
+            build_calls[0] += 1
+            if build_calls[0] == 2:
+                raise RuntimeError("simulated mid-quantization build failure")
+            return orig_build(*args, **kwargs)
+
+        with (
+            patch.object(nv_mod, "probe_quantization_capabilities", return_value=fake_fp8_caps),
+            patch.object(nv_mod, "_build_quantized_linear", side_effect=_fail_second_build),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated mid-quantization build failure"):
+                apply_quantization(m_stage, mode="fp8", device="cpu", fuse_projections=False)
+        self.assertFalse(any(is_quantized_linear(m) for m in m_stage.modules()))
+        self.assertFalse(getattr(m_stage, "_quantization_active", False))
+
+        # 5. DecisionModel.train() / .eval() resets & disables graph runner and clears submodule fusion cache
+        m_life = _build_aligned_decision_model(layer_types=("full_attention",))
+        m_life.eval()
+        layer0 = m_life.model.language_model.layers[0]
+        summary = fuse_decision_model_projections(m_life.model.language_model)
+        self.assertGreater(summary.full_attn_qkv_fused, 0)
+        self.assertFalse(getattr(m_life, "_quantization_active", False))
+        self.assertFalse(getattr(m_life.model, "_quantization_active", False))
+
+        # Populate partial-slice _SplitSliceCache on submodule-fused q_proj
+        x = torch.randn(1, 2, layer0.self_attn.qkv_proj.in_features)
+        _ = layer0.self_attn.q_proj(x)
+        cache = layer0.self_attn.q_proj._cache
+        gen_before_cast = cache._generation
+        m_life.bfloat16()
+        self.assertGreater(cache._generation, gen_before_cast)
+        m_life.to(torch.float32)
+
+        runner_life = BucketedCUDAGraphRunner(
+            m_life.model,
+            mode="lazy",
+            buckets=(16, 32),
+            allow_cpu_simulation=True,
+        )
+        try:
+            m_life._graph_runner = runner_life
+            ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+            _ = runner_life.forward_readout(
+                {"input_ids": ids, "attention_mask": torch.ones_like(ids)},
+                None,
+            )
+            self.assertGreater(len(runner_life._slots), 0)
+            self.assertTrue(runner_life.stats.enabled)
+
+            _ = layer0.self_attn.q_proj(x)
+            gen_before_train = cache._generation
+            m_life.train(True)
+            self.assertEqual(len(runner_life._slots), 0)
+            self.assertFalse(runner_life.stats.enabled)
+            self.assertEqual(runner_life.stats.disabled_reason, "training_mode")
+            self.assertGreater(cache._generation, gen_before_train)
+
+            m_life.eval()
+            self.assertTrue(runner_life.stats.enabled)
+            self.assertIsNone(runner_life.stats.disabled_reason)
+        finally:
+            runner_life.close()
 
 
 if __name__ == "__main__":

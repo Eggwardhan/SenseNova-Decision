@@ -1476,7 +1476,7 @@ class SmallQwen35PythonAndServiceIntegrationTests(unittest.TestCase):
             full_cfg["settings"],
             full_cfg["head"],
         )
-        small_model = DecisionModel(full_cfg["backbone"], full_cfg["head"]).bfloat16()
+        small_model = DecisionModel(full_cfg["backbone"], full_cfg["head"]).bfloat16().eval()
 
         def _build_real_cpu_predictor(*_a, **kw):
             pred = Predictor(
@@ -1498,6 +1498,7 @@ class SmallQwen35PythonAndServiceIntegrationTests(unittest.TestCase):
                 buckets=(256, 512),
                 allow_cpu_simulation=True,
                 graph_factory=SimGraph,
+                _owner_predictor=pred,
             )
             pred.graph_runner = runner
             small_model._graph_runner = runner

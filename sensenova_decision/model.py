@@ -126,8 +126,10 @@ class DecisionModel(nn.Module):
 
     def _notify_lifecycle_change(self) -> None:
         sync_fast_prefill(self)
-        if getattr(self, "_quantization_active", False) or getattr(
-            getattr(self, "model", None), "_quantization_active", False
+        if (
+            getattr(self, "_quantization_active", False)
+            or getattr(getattr(self, "model", None), "_quantization_active", False)
+            or bool(iter_module_tree_owners(self, "_sensenova_quant_owner_ref"))
         ):
             from .fast_runtime.quantization.fusion import clear_fusion_caches
 
@@ -145,6 +147,12 @@ class DecisionModel(nn.Module):
             seen_runners.add(rid)
             if callable(getattr(runner, "reset", None)):
                 runner.reset()
+
+    def train(self, mode: bool = True):
+        result = super().train(mode)
+        if hasattr(self, "model"):
+            self._notify_lifecycle_change()
+        return result
 
     def _run_managed_cast(self, op):
         self._in_managed_cast = True
