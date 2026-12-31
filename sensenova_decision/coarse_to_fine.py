@@ -327,7 +327,12 @@ def resolve_predictor_defaults(
     else:
         raw_px = proc_head.get("image_max_pixels") if isinstance(proc_head, dict) else None
         resolved_px = int(raw_px) if _is_int(raw_px) else DEFAULT_IMAGE_MAX_PIXELS
-        encode_px = resolved_px if MIN_IMAGE_MAX_PIXELS <= resolved_px <= MAX_IMAGE_MAX_PIXELS else None
+        # Keep encode(payload) compatible with processors that have no image settings.
+        encode_px = (
+            resolved_px
+            if isinstance(proc_head, dict) and MIN_IMAGE_MAX_PIXELS <= resolved_px <= MAX_IMAGE_MAX_PIXELS
+            else None
+        )
     coarse_px = resolved_px if resolved_px >= MIN_IMAGE_MAX_PIXELS else DEFAULT_IMAGE_MAX_PIXELS
     return (
         resolved_px,

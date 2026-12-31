@@ -702,7 +702,8 @@ class PyTorchRuntimeAndGraphTests(unittest.TestCase):
             allow_cpu_simulation=True,
             graph_factory=SimGraph,
         )
-        eager_runner = BucketedCUDAGraphRunner(model.model, mode="off", buckets=(8, 16, 32))
+        eager_model = _build_small_decision_model()
+        eager_runner = BucketedCUDAGraphRunner(eager_model.model, mode="off", buckets=(8, 16, 32))
 
         for seq_len, positions in [(5, None), (12, [1, 4, 7, 10]), (7, None), (40, None)]:
             ids = torch.randint(1, 50, (1, seq_len))
@@ -718,6 +719,7 @@ class PyTorchRuntimeAndGraphTests(unittest.TestCase):
         model._graph_runner = runner
         model.load_state_dict(model.state_dict())
         self.assertEqual(runner.stats.captured_buckets, [])
+        runner.close()
 
         attempts = {"count": 0}
 
@@ -740,6 +742,7 @@ class PyTorchRuntimeAndGraphTests(unittest.TestCase):
         self.assertEqual(attempts["count"], 2)
         self.assertEqual(oom_runner.stats.disabled_buckets, [8])
         self.assertGreaterEqual(oom_runner.stats.fallback_reasons.get("bucket_disabled", 0), 2)
+        oom_runner.close()
 
         exp_runner = BucketedCUDAGraphRunner(
             model.model,
@@ -756,6 +759,7 @@ class PyTorchRuntimeAndGraphTests(unittest.TestCase):
         self.assertEqual(exp_runner.stats.disabled_reason, "expandable_segments")
         self.assertIsNone(exp_runner.graph_pool)
         self.assertFalse(exp_runner.warmup((8, 16))["enabled"])
+        exp_runner.close()
 
         bf16_model = _build_small_decision_model().bfloat16()
         cast_runner = BucketedCUDAGraphRunner(

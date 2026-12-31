@@ -1,7 +1,8 @@
 """Load the fixed Decision-4B architecture and reuse it across requests."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
+import os
 from pathlib import Path
 import threading
 
@@ -35,6 +36,7 @@ from .media import _image as _decode_rgb_image
 from .processing import DecisionProcessor, _structured_image
 from .fast_runtime import (
     BucketedCUDAGraphRunner,
+    DEFAULT_QUANTIZATION_MODE,
     WARMUP_GRAPH_BUCKETS,
     cast_backbone_preserving_fp32_norm,
     configure_fla_kernels,
@@ -44,9 +46,18 @@ from .fast_runtime import (
     probe_linear_attention_fast_path,
     release_fla_lease,
     resolve_cuda_graph_mode,
+    resolve_quantization_mode,
     resolve_target_device,
     uninstall_fast_prefill,
 )
+from .fast_runtime.constants import (
+    clear_module_tree_owner,
+    is_graph_runner_reserved,
+    iter_module_tree,
+    iter_module_tree_owners,
+    tag_module_tree_owner,
+)
+from .fast_runtime.fused_ops import has_fast_prefill_installed
 from .model import DecisionModel
 from .structured import MODEL, format_response
 
@@ -131,8 +142,40 @@ def _disabled_prefill(reason: str) -> dict:
     }
 
 
+def _assert_model_available_for_predictor(model) -> None:
+    """Reject runtime-owned or already quantized models before changing their state."""
+    for pred in iter_module_tree_owners(model, "_sensenova_predictor_ref"):
+        if not getattr(pred, "_closed", False):
+            raise RuntimeError(
+                "Model or shared submodule is already owned by an active Predictor. "
+                "Call predictor.close() on the existing Predictor before wrapping it again."
+            )
+    runners = list(iter_module_tree_owners(model, "_sensenova_graph_runner_ref"))
+    for obj in (model, getattr(model, "model", None)):
+        r = getattr(obj, "_graph_runner", None) if obj is not None else None
+        if r is not None:
+            runners.append(r)
+    for runner in runners:
+        if is_graph_runner_reserved(runner):
+            raise RuntimeError(
+                "Model or shared submodule already has an active or captured CUDA Graph runner. "
+                "Close the existing graph runner before creating a Predictor."
+            )
+    # BF16 fusion also sets _quantization_active, and shared layers may lack a root flag.
+    if any(getattr(mod, "_is_quantized_linear", False) for mod in iter_module_tree(model)):
+        raise RuntimeError(
+            "The model contains already quantized linear layers. Reload the original weights "
+            "and pass quantization=... to load_model() or Predictor() at construction."
+        )
+
+
 class Predictor:
-    """Thread-safe inference wrapper around DecisionModel and DecisionProcessor."""
+    """Thread-safe inference wrapper around DecisionModel and DecisionProcessor.
+
+    Enforces single active-owner semantics per model/submodule tree: wrapping a
+    model (or any shared submodule) while another ``Predictor`` or active
+    ``BucketedCUDAGraphRunner`` owns it fails closed before any mutation.
+    """
 
     def __init__(
         self,
@@ -141,8 +184,10 @@ class Predictor:
         *,
         profile="raw",
         fast_kernels=True,
-        cuda_graph="lazy",
+        cuda_graph=None,
         configured_cuda_graph=None,
+        quantization=DEFAULT_QUANTIZATION_MODE,
+        configured_quantization=None,
         defer_warmup=False,
         base_model=MODEL,
         enable_profile_routes=False,
@@ -154,8 +199,10 @@ class Predictor:
         coarse_to_fine=None,
         max_forward_passes=None,
     ):
+        _assert_model_available_for_predictor(model)
         self.model = model
         self.processor = processor
+        self._closed = False
         resolved_profile = normalize_profile(profile, allow_none=False)
         assert resolved_profile is not None
         self.profile = resolved_profile
@@ -171,9 +218,26 @@ class Predictor:
             self.processor, image_max_pixels, coarse_to_fine, max_forward_passes
         )
         self.fast_kernels = bool(fast_kernels)
-        raw_configured_graph = cuda_graph if configured_cuda_graph is None else configured_cuda_graph
-        self.configured_cuda_graph_mode = resolve_cuda_graph_mode(raw_configured_graph, env={})
-        self.cuda_graph_mode = resolve_cuda_graph_mode(cuda_graph)
+        env_cuda_graph = os.environ.get("SENSENOVA_CUDA_GRAPH", "").strip()
+        default_bf16_graph = (
+            "lazy"
+            if configured_cuda_graph is None
+            else resolve_cuda_graph_mode(configured_cuda_graph, env={})
+        )
+        explicit_cuda_graph = bool(env_cuda_graph) or (cuda_graph is not None)
+        requested_cuda_graph = resolve_cuda_graph_mode(
+            default_bf16_graph if cuda_graph is None else cuda_graph
+        )
+        explicit_configured_graph = (
+            resolve_cuda_graph_mode(cuda_graph, env={})
+            if (configured_cuda_graph is None and cuda_graph is not None)
+            else default_bf16_graph
+        )
+        raw_configured_quant = (
+            quantization if configured_quantization is None else configured_quantization
+        )
+        self.configured_quantization_mode = resolve_quantization_mode(raw_configured_quant, env={})
+        self.quantization_mode = resolve_quantization_mode(quantization)
         self._predict_lock = threading.RLock()
         self.calibrator = (
             calibrator
@@ -187,17 +251,64 @@ class Predictor:
         )
 
         self.device = _infer_model_device(self.model)
+        if self.quantization_mode != "none":
+            from .fast_runtime.quantization import apply_quantization
+
+            quant_dict = apply_quantization(
+                self.model,
+                mode=self.quantization_mode,
+                device=self.device,
+            ).to_dict()
+            quant_dict["configured_mode"] = self.configured_quantization_mode
+            self.quantization = quant_dict
+            if self.quantization.get("enabled"):
+                self.model._quantization_active = True
+        else:
+            self.quantization = {
+                "requested_mode": "none",
+                "configured_mode": self.configured_quantization_mode,
+                "active_mode": "none",
+                "enabled": False,
+                "reason": "disabled",
+            }
+
+        quant_active = bool(self.quantization.get("enabled", False))
+        if quant_active and not explicit_cuda_graph:
+            self.cuda_graph_mode = "off"
+            self.configured_cuda_graph_mode = "off"
+        elif explicit_cuda_graph:
+            self.cuda_graph_mode = requested_cuda_graph
+            self.configured_cuda_graph_mode = (
+                "off"
+                if (quant_active and cuda_graph is None)
+                else explicit_configured_graph
+            )
+        else:
+            self.cuda_graph_mode = default_bf16_graph
+            self.configured_cuda_graph_mode = default_bf16_graph
+
         self.fp32_heads = enforce_fp32_heads(self.model, include_lm_head=True, verify=True)
         self.readout_precision = describe_readout_precision(self.model)
         self._fla_lease_id: str | None = None
         self.graph_runner: BucketedCUDAGraphRunner | None = None
+        self._init_graph_runner: BucketedCUDAGraphRunner | None = None
+        prefill_was_installed = has_fast_prefill_installed(self.model)
+        self._installed_prefill_here = False
 
         try:
             if self.fast_kernels and self.device.type == "cuda":
                 self.fla_fast_path = probe_linear_attention_fast_path(device=self.device, log=True)
                 self.fla_kernels = configure_fla_kernels(device=self.device)
                 self._fla_lease_id = self.fla_kernels.get("lease_id")
-                self.prefill_fusion = install_fast_prefill(self.model)
+                self.prefill_fusion = install_fast_prefill(
+                    self.model,
+                    fuse_ffn=not (
+                        quant_active or bool(getattr(self.model, "_quantization_active", False))
+                    ),
+                )
+                self._installed_prefill_here = (not prefill_was_installed) and bool(
+                    self.prefill_fusion.get("installed", False)
+                )
             elif self.fast_kernels:
                 reason = f"device_{self.device.type}"
                 self.fla_fast_path = probe_linear_attention_fast_path(device=self.device, log=False)
@@ -215,6 +326,8 @@ class Predictor:
                 self.fla_kernels = _disabled_fla_kernels("disabled_by_flag")
                 self.prefill_fusion = _disabled_prefill("disabled_by_flag")
 
+            tag_module_tree_owner(self.model, "_sensenova_predictor_ref", self)
+
             qwen_backbone = getattr(self.model, "model", None)
             target_backbone = qwen_backbone if qwen_backbone is not None else self.model
             effective_graph_mode = self.cuda_graph_mode if qwen_backbone is not None else "off"
@@ -222,24 +335,32 @@ class Predictor:
                 target_backbone,
                 mode=effective_graph_mode,
                 configured_mode=self.configured_cuda_graph_mode,
+                _owner_predictor=self,
             )
+            self._init_graph_runner = self.graph_runner
             self.model._graph_runner = self.graph_runner
+            tag_module_tree_owner(self.model, "_sensenova_graph_runner_ref", self.graph_runner)
 
             if self.cuda_graph_mode == "auto" and not defer_warmup:
                 self.warmup_cuda_graphs()
         except BaseException:
-            if self.fast_kernels and self.device.type == "cuda":
-                try:
-                    uninstall_fast_prefill(self.model)
-                except Exception:
-                    pass
             self.close()
             raise
 
+    def __enter__(self) -> "Predictor":
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Predictor is closed.")
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
     def warmup_cuda_graphs(self, buckets=WARMUP_GRAPH_BUCKETS) -> dict:
-        if self.graph_runner is None:
-            return {"enabled": False}
         with self._predict_lock:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("Predictor is closed.")
+            if self.graph_runner is None:
+                return {"enabled": False}
             return self.graph_runner.warmup(buckets)
 
     def runtime_status(self) -> dict:
@@ -258,6 +379,7 @@ class Predictor:
                 "pinned_kernels": list(self.fla_kernels.get("pinned_kernels", [])),
             },
             "prefill_fusion": dict(self.prefill_fusion),
+            "quantization": dict(self.quantization),
             "cuda_graph": (
                 self.graph_runner.stats.to_dict()
                 if self.graph_runner is not None
@@ -272,14 +394,33 @@ class Predictor:
 
     def close(self) -> None:
         with self._predict_lock:
+            self._closed = True
             if getattr(self, "_fla_lease_id", None) is not None:
                 release_fla_lease(self._fla_lease_id)
                 self._fla_lease_id = None
-            if getattr(self, "graph_runner", None) is not None:
-                self.graph_runner.close()
-                self.graph_runner = None
-            if getattr(self, "model", None) is not None:
-                self.model._graph_runner = None
+            owned_runners: list[object] = []
+            for attr in ("graph_runner", "_init_graph_runner"):
+                r = getattr(self, attr, None)
+                if r is not None and not any(r is existing for existing in owned_runners):
+                    owned_runners.append(r)
+            self.graph_runner = None
+            self._init_graph_runner = None
+            model = getattr(self, "model", None)
+            for runner in owned_runners:
+                if model is not None:
+                    clear_module_tree_owner(model, "_sensenova_graph_runner_ref", runner)
+                runner.close()
+            if model is not None:
+                current_runner = getattr(model, "_graph_runner", None)
+                if current_runner is not None and any(current_runner is r for r in owned_runners):
+                    model._graph_runner = None
+                clear_module_tree_owner(model, "_sensenova_predictor_ref", self)
+                if getattr(self, "_installed_prefill_here", False):
+                    self._installed_prefill_here = False
+                    try:
+                        uninstall_fast_prefill(model)
+                    except Exception:
+                        pass
 
     def _encode_checked(self, payload, **kwargs):
         try:
@@ -347,6 +488,8 @@ class Predictor:
         coarse_to_fine: bool | dict | CoarseToFineConfig | None = None,
     ) -> tuple[dict, dict]:
         """Run inference and atomically return ``(formatted_response, profile_meta)`` from one snapshot."""
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Predictor is closed.")
         if not isinstance(payload, dict):
             raise TypeError("Expected a JSON object with state and questions")
         clean_payload, req_px, eff_c2f, explicit_c2f = resolve_request_options(
@@ -379,6 +522,8 @@ class Predictor:
         assert effective_profile is not None
 
         with self._predict_lock:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("Predictor is closed.")
             raw_qs = encode_payload.get("questions")
             if (
                 self.max_forward_passes is not None
@@ -405,15 +550,18 @@ class Predictor:
             )
 
             raw_answers = {}
-            for qid, question in encoded_questions:
-                if bbox_contexts is not None and qid in bbox_contexts:
-                    ans = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f, budget)
-                else:
-                    budget.require_base()
-                    ans, _ = self._invoke_model(
-                        question, encode_payload["questions"][qid].get("criteria"), budget
-                    )
-                raw_answers[qid] = ans
+            run_device = _infer_model_device(self.model)
+            cuda_ctx = torch.cuda.device(run_device) if run_device.type == "cuda" else nullcontext()
+            with cuda_ctx:
+                for qid, question in encoded_questions:
+                    if bbox_contexts is not None and qid in bbox_contexts:
+                        ans = self._run_c2f_question(question, bbox_contexts[qid], eff_c2f, budget)
+                    else:
+                        budget.require_base()
+                        ans, _ = self._invoke_model(
+                            question, encode_payload["questions"][qid].get("criteria"), budget
+                        )
+                    raw_answers[qid] = ans
             tokens = budget.input_tokens
             answers, profile_meta = self.calibrator.apply_answers_with_meta(
                 raw_answers, profile=effective_profile
@@ -462,8 +610,10 @@ def load_model(
     *,
     profile="raw",
     fast_kernels=True,
-    cuda_graph="lazy",
+    cuda_graph=None,
     configured_cuda_graph=None,
+    quantization=DEFAULT_QUANTIZATION_MODE,
+    configured_quantization=None,
     defer_warmup=False,
     base_model=MODEL,
     enable_profile_routes=False,
@@ -520,6 +670,8 @@ def load_model(
         fast_kernels=fast_kernels,
         cuda_graph=cuda_graph,
         configured_cuda_graph=configured_cuda_graph,
+        quantization=quantization,
+        configured_quantization=configured_quantization,
         defer_warmup=defer_warmup,
         base_model=base_model,
         enable_profile_routes=enable_profile_routes,

@@ -300,6 +300,7 @@ def schemas(
             "models": array(ref("ModelEntry"), minItems=1),
             "fla_fast_path": {"type": "object"},
             "prefill_fusion": {"type": "object"},
+            "quantization": {"type": "object"},
             "cuda_graph": {"type": "object"},
             "fp32_heads": mapping(text),
             "readout_precision": mapping(precision_entry),

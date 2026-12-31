@@ -24,6 +24,10 @@ from sensenova_decision.coarse_to_fine import (
     validate_image_max_pixels,
     validate_max_forward_passes,
 )
+from sensenova_decision.fast_runtime.constants import (
+    DEFAULT_QUANTIZATION_MODE,
+    QUANTIZATION_MODES,
+)
 
 
 class _TrackExplicitAction(argparse.Action):
@@ -46,8 +50,10 @@ class SenseNovaDecisionModel:
         processor_path=None,
         profile="raw",
         fast_kernels=True,
-        cuda_graph="lazy",
+        cuda_graph=None,
         configured_cuda_graph=None,
+        quantization=DEFAULT_QUANTIZATION_MODE,
+        configured_quantization=None,
         defer_warmup=False,
         base_model=DEFAULT_BASE_MODEL,
         enable_profile_routes=False,
@@ -71,8 +77,10 @@ class SenseNovaDecisionModel:
         if (
             profile == "raw"
             and fast_kernels is True
-            and cuda_graph == "lazy"
+            and cuda_graph is None
             and configured_cuda_graph is None
+            and quantization == DEFAULT_QUANTIZATION_MODE
+            and configured_quantization is None
             and not defer_warmup
             and base_model == DEFAULT_BASE_MODEL
             and not enable_profile_routes
@@ -94,6 +102,8 @@ class SenseNovaDecisionModel:
                 fast_kernels=fast_kernels,
                 cuda_graph=cuda_graph,
                 configured_cuda_graph=configured_cuda_graph,
+                quantization=quantization,
+                configured_quantization=configured_quantization,
                 defer_warmup=defer_warmup,
                 base_model=base_model,
                 enable_profile_routes=enable_profile_routes,
@@ -139,8 +149,10 @@ def load_model(
     processor_path=None,
     profile="raw",
     fast_kernels=True,
-    cuda_graph="lazy",
+    cuda_graph=None,
     configured_cuda_graph=None,
+    quantization=DEFAULT_QUANTIZATION_MODE,
+    configured_quantization=None,
     defer_warmup=False,
     base_model=DEFAULT_BASE_MODEL,
     enable_profile_routes=False,
@@ -161,6 +173,8 @@ def load_model(
         fast_kernels=fast_kernels,
         cuda_graph=cuda_graph,
         configured_cuda_graph=configured_cuda_graph,
+        quantization=quantization,
+        configured_quantization=configured_quantization,
         defer_warmup=defer_warmup,
         base_model=base_model,
         enable_profile_routes=enable_profile_routes,
@@ -242,6 +256,16 @@ def build_parser():
         help="Disable FLA autotuner cache seeding and fused BF16 prefill kernels",
     )
     parser.add_argument(
+        "--quantization",
+        dest="quantization",
+        default=DEFAULT_QUANTIZATION_MODE,
+        choices=list(QUANTIZATION_MODES),
+        help=(
+            "Optional GPU quantization mode: none (default BF16), auto (hardware-aware), "
+            "nvfp4_fp8down, nvfp4 (sm_120), or fp8 (sm_89+)"
+        ),
+    )
+    parser.add_argument(
         "--image-max-pixels",
         "--image_max_pixels",
         dest="image_max_pixels",
@@ -303,6 +327,7 @@ def main(argv=None):
             profile=args.profile,
             fast_kernels=not args.no_fast_kernels,
             cuda_graph=args.cuda_graph,
+            quantization=args.quantization,
             enable_profile_routes=args.enable_profile_routes,
             allow_request_profile=args.allow_request_profile,
             image_max_pixels=cli_max_pixels,

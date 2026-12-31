@@ -447,22 +447,22 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
         for bad_call in (
             lambda: p_hi.predict(_text_req(1), coarse_to_fine=True),
             lambda: p_hi.predict({**base_payload, "image_max_pixels": DEFAULT_IMAGE_MAX_PIXELS}, image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS),
-            lambda: self._make_predictor(model, encoder, coarse_to_fine=True).predict({"state": "Two", "images": [img_4k, img_4k], "questions": {"t": _bbox_q()}}),
+            lambda: self._make_predictor(self._make_model(), encoder, coarse_to_fine=True).predict({"state": "Two", "images": [img_4k, img_4k], "questions": {"t": _bbox_q()}}),
         ):
             with self.assertRaises(InputValidationError):
                 bad_call()
 
         # Shared processor isolation across Predictor instances + mixed native/structured Choice isolation
         model.reset(bbox_fn=lambda _i, _q: _bbox_ans((0.45, 0.45, 0.48, 0.48), 0.70))
-        p_low = self._make_predictor(model, encoder, image_max_pixels=1_000_000)
-        p_def = self._make_predictor(model, encoder)
-        p_def_c2f = self._make_predictor(model, encoder, coarse_to_fine=True)
+        p_low = self._make_predictor(self._make_model(), encoder, image_max_pixels=1_000_000)
+        p_def = self._make_predictor(self._make_model(), encoder)
+        p_def_c2f = self._make_predictor(self._make_model(), encoder, coarse_to_fine=True)
         self.assertEqual((p_def.max_forward_passes, encoder.head["image_max_pixels"]), (None, DEFAULT_IMAGE_MAX_PIXELS))
         choice_req = {"state": "Inspect.", "images": [img_4k], "questions": {"c": _choice_q()}}
         for pred, band in ((p_low, (900, 1000)), (p_hi, (3000, 3200)), (p_def, (1500, 1600)), (p_low, (900, 1000))):
-            model.reset()
+            pred.model.reset()
             pred.predict(choice_req)
-            self.assertTrue(band[0] <= model.calls[0][1] <= band[1], model.calls)
+            self.assertTrue(band[0] <= pred.model.calls[0][1] <= band[1], pred.model.calls)
 
         for req, c_idx, b_idx, c_min in (
             ({"state": "Inspect.", "images": [img_4k], "questions": {"q_c": _choice_q(), "q_b": _bbox_q("Btn")}, "coarse_to_fine": {"enabled": True, "coarse_max_pixels": 1_000_000}}, 0, 1, 3000),
@@ -476,26 +476,26 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
         # Default 17-question plain-text (c2f=False & True), 20-bbox extra cap (36 calls), and explicit hard caps
         plain_17 = _text_req(17)
         for pred in (p_def, p_def_c2f):
-            model.reset()
+            model = pred.model.reset()
             out = pred.predict(plain_17)
             self.assertEqual((len(out["answers"]), len(model.calls), out["usage"]["input_tokens"]), (17, 17, sum(c[2] for c in model.calls)))
-        model.reset()
+        model = p_def.model.reset()
         out_20 = p_def.predict(_bbox_req(img_4k, count=20, c2f_opt=True))
         self.assertEqual((len(out_20["answers"]), len(model.calls), out_20["usage"]["input_tokens"]), (20, 20 + c2f.DEFAULT_MAX_EXTRA_FORWARD_PASSES, sum(c[2] for c in model.calls)))
 
+        model = self._make_model()
         p_cap4 = self._make_predictor(model, encoder, max_forward_passes=4)
-        model.reset()
         out_cap = p_cap4.predict(_bbox_req(img_4k, count=3, c2f_opt=True))
         self.assertEqual((len(model.calls), set(out_cap["answers"]), out_cap["usage"]["input_tokens"]), (4, {"q0", "q1", "q2"}, sum(c[2] for c in model.calls)))
         for cap, req in ((4, _bbox_req(img_4k, count=5)), (16, plain_17)):
-            model.reset()
+            model = self._make_model()
             with self.assertRaises(InputValidationError):
                 self._make_predictor(model, encoder, max_forward_passes=cap).predict(req)
             self.assertEqual(len(model.calls), 0)
 
         # Failed-forward input_tokens exact accounting (non-finite Stage-2 passes + raising _invoke_model)
         nan_err = ValueError("Non-finite localization prediction")
-        model.reset(fail_on={2: nan_err, 4: nan_err, 6: nan_err, 8: nan_err})
+        model = p_def.model.reset(fail_on={2: nan_err, 4: nan_err, 6: nan_err, 8: nan_err})
         out_fail = p_def.predict(_bbox_req(img_4k, count=4, c2f_opt=True, extra_qs={"q_tail": _choice_q()}))
         self.assertEqual((len(model.calls), out_fail["usage"]["input_tokens"], out_fail["answers"]["q_tail"]["choice"]), (9, sum(c[2] for c in model.calls), "a"))
         for i in range(4):
@@ -522,7 +522,7 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
                 enc_tight = self._build_processor(max_ctx=max_ctx)
                 with self.assertRaisesRegex(ContextLengthError, expected_msg):
                     enc_tight.encode_bbox_for_image(ctx_preview["q"][0], crop_win.crop_image(img_sq), image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)
-                model.reset(bbox_fn=lambda _i, _q: _bbox_ans(ov_box, 0.70))
+                model = self._make_model(bbox_fn=lambda _i, _q: _bbox_ans(ov_box, 0.70))
                 out_ov = self._make_predictor(model, enc_tight, image_max_pixels=1_000_000).predict(
                     _bbox_req(img_sq, c2f_opt={"enabled": True, "coarse_max_pixels": 1_000_000, "refine_max_pixels": HIGHRES_IMAGE_MAX_PIXELS}, extra_qs={"q_after": _choice_q({"yes": "Yes", "no": "No"})})
                 )
@@ -556,8 +556,8 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
 
         # Per-request overrides on both default (off) and C2F-enabled (on) Predictors + base_config inheritance
         for srv_c2f, omit_calls in ((None, 1), (True, 2)):
+            model = self._make_model()
             pred = self._make_predictor(model, encoder, coarse_to_fine=srv_c2f)
-            model.reset()
             pred.predict(_bbox_req(img_4k))
             self.assertEqual(len(model.calls), omit_calls)
             model.reset()
@@ -576,9 +576,10 @@ class EndToEndProcessorAndHTTPTests(unittest.TestCase):
                     model.reset()
                     pred.predict(_bbox_req(img_4k), coarse_to_fine=req_c2f)
                     self.assertEqual(len(model.calls), exp_calls)
-        model.reset()
+        model = p_hr_dc.model.reset()
         p_hr_dc.predict({"state": "Inspect.", "images": [img_4k], "questions": {"q_c": _choice_q(), "q_b": _bbox_q()}}, image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS, coarse_to_fine=CoarseToFineConfig(crop_expand_ratio=3.0))
         self.assertTrue(len(model.calls) == 3 and model.calls[0][1] > 3000 and model.calls[1][1] > 3000)
+        p_hr_dc.close()
 
         # CLI main() end-to-end with omitted / partial-dict / empty-dict / disabled-dict / --coarse-to-fine / null rejection
         png_4k_url = f"data:image/png;base64,{_png_b64(3840, 2160)}"

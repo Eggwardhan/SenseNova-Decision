@@ -47,8 +47,11 @@ from sensenova_decision.coarse_to_fine import (
     validate_max_forward_passes,
 )
 from sensenova_decision.fast_runtime.constants import (
+    DEFAULT_QUANTIZATION_MODE,
+    QUANTIZATION_MODES,
     WARMUP_GRAPH_BUCKETS,
     resolve_cuda_graph_mode,
+    resolve_quantization_mode,
 )
 from sensenova_decision.structured import image_reference, is_structured
 
@@ -548,9 +551,17 @@ class SafetensorsWorker(Backend):
         resolved_profile = normalize_profile(getattr(args, "profile", "raw"), allow_none=False)
         assert resolved_profile is not None
         self.profile = resolved_profile
-        raw_graph_arg = getattr(args, "cuda_graph", "auto")
-        self.configured_cuda_graph = resolve_cuda_graph_mode(raw_graph_arg, env={})
-        self.cuda_graph = resolve_cuda_graph_mode(raw_graph_arg)
+        raw_graph_arg = getattr(args, "cuda_graph", None)
+        effective_raw_graph = "auto" if raw_graph_arg is None else raw_graph_arg
+        self.configured_cuda_graph = resolve_cuda_graph_mode(effective_raw_graph, env={})
+        self.cuda_graph = resolve_cuda_graph_mode(effective_raw_graph)
+        if hasattr(args, "_explicit_cuda_graph"):
+            self._cli_explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False))
+        else:
+            self._cli_explicit_cuda_graph = raw_graph_arg not in (None, "auto")
+        raw_quant_arg = getattr(args, "quantization", DEFAULT_QUANTIZATION_MODE)
+        self.configured_quantization = resolve_quantization_mode(raw_quant_arg, env={})
+        self.quantization = resolve_quantization_mode(raw_quant_arg)
         self.fast_kernels = not bool(getattr(args, "no_fast_kernels", False))
         self.enable_profile_routes = bool(getattr(args, "enable_profile_routes", False))
         self.allow_request_profile = bool(getattr(args, "allow_request_profile", False))
@@ -612,14 +623,21 @@ class SafetensorsWorker(Backend):
         dev_arg = getattr(target_device, "type", str(target_device))
         if getattr(target_device, "index", None) is not None:
             dev_arg = f"{dev_arg}:{target_device.index}"
+        cuda_graph_arg = (
+            None
+            if (self.quantization != DEFAULT_QUANTIZATION_MODE and not self._cli_explicit_cuda_graph)
+            else self.cuda_graph
+        )
         loaded = load_model_fn(
             args.safetensors,
             dev_arg,
             args.processor_path,
             profile=self.profile,
             fast_kernels=self.fast_kernels,
-            cuda_graph=self.cuda_graph,
+            cuda_graph=cuda_graph_arg,
             configured_cuda_graph=self.configured_cuda_graph,
+            quantization=self.quantization,
+            configured_quantization=self.configured_quantization,
             defer_warmup=True,
             base_model=self.primary_model,
             enable_profile_routes=self.enable_profile_routes,
@@ -634,6 +652,16 @@ class SafetensorsWorker(Backend):
             snap = status_fn()
             with self._health_lock:
                 self._runtime_snapshot = dict(snap)
+            # Sync resolved CUDA Graph modes when quantization deferred graph selection
+            # (covers active quantization defaulting to "off", env-only SENSENOVA_CUDA_GRAPH
+            # overrides keeping configured_mode="off", and BF16 fallback preserving "auto").
+            if cuda_graph_arg is None:
+                cg_snap = snap.get("cuda_graph")
+                if isinstance(cg_snap, dict):
+                    if cg_snap.get("mode"):
+                        self.cuda_graph = str(cg_snap["mode"])
+                    if cg_snap.get("configured_mode"):
+                        self.configured_cuda_graph = str(cg_snap["configured_mode"])
         return loaded
 
     def available(self):
@@ -684,6 +712,17 @@ class SafetensorsWorker(Backend):
             "models": self.models_payload(),
             "fla_fast_path": fla_info,
             "prefill_fusion": dict(runtime.get("prefill_fusion", {})),
+            "quantization": dict(
+                runtime.get(
+                    "quantization",
+                    {
+                        "requested_mode": self.quantization,
+                        "configured_mode": self.configured_quantization,
+                        "active_mode": "none",
+                        "enabled": False,
+                    },
+                )
+            ),
             "cuda_graph": cuda_graph_info,
             "fp32_heads": dict(runtime.get("fp32_heads", {})),
             "readout_precision": dict(runtime.get("readout_precision", {})),
@@ -1174,12 +1213,25 @@ def parse_args(argv=None):
         action=_TrackExplicitAction,
         default="auto",
         choices=["auto", "lazy", "off"],
-        help="Safetensors CUDA Graph mode (default: auto, pre-warmed before binding the HTTP port)",
+        help=(
+            "Safetensors CUDA Graph mode (default: auto for BF16, pre-warmed before binding the "
+            "HTTP port; defaults to off when quantization is active unless explicitly set)"
+        ),
     )
     parser.add_argument(
         "--no-fast-kernels",
         action="store_true",
         help="Disable Safetensors FLA autotuner cache seeding and fused BF16 prefill kernels",
+    )
+    parser.add_argument(
+        "--quantization",
+        action=_TrackExplicitAction,
+        default=DEFAULT_QUANTIZATION_MODE,
+        choices=list(QUANTIZATION_MODES),
+        help=(
+            "Optional Safetensors GPU quantization mode: none (default BF16), auto, "
+            "nvfp4_fp8down, nvfp4 (sm_120), or fp8 (sm_89+)"
+        ),
     )
     parser.add_argument(
         "--allow-request-profile",
@@ -1213,6 +1265,7 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     explicit_profile = bool(getattr(args, "_explicit_profile", False))
     explicit_cuda_graph = bool(getattr(args, "_explicit_cuda_graph", False))
+    explicit_quantization = bool(getattr(args, "_explicit_quantization", False))
     # A standalone Safetensors snapshot ships without the GGUF launcher.
     if (args.safetensors is None and args.model_dir is None
             and not (ROOT / Path(LAUNCH[-1]).name).exists() and (ROOT / "model.safetensors").is_file()):
@@ -1222,7 +1275,9 @@ def parse_args(argv=None):
     if not args.safetensors and (
         explicit_profile
         or explicit_cuda_graph
+        or explicit_quantization
         or args.profile != "raw"
+        or args.quantization != DEFAULT_QUANTIZATION_MODE
         or args.enable_profile_routes
         or args.no_fast_kernels
         or args.allow_request_profile
@@ -1232,7 +1287,7 @@ def parse_args(argv=None):
         or args.model_name != MODEL
     ):
         parser.error(
-            "--profile, --enable-profile-routes, --cuda-graph, --no-fast-kernels, "
+            "--profile, --enable-profile-routes, --cuda-graph, --no-fast-kernels, --quantization, "
             "--allow-request-profile, --image-max-pixels, --coarse-to-fine, --max-forward-passes "
             "and non-default --model-name require --safetensors"
         )
