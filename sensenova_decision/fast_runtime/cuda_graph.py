@@ -22,6 +22,8 @@ from .constants import (
     iter_module_tree_owners,
     resolve_attention_config_flags,
     resolve_cuda_graph_mode,
+    module_has_hooks_or_override as _module_has_hooks_or_override,
+    safe_cuda_empty_cache as _safe_cuda_empty_cache,
     select_bucket,
     tag_module_tree_owner,
 )
@@ -32,21 +34,6 @@ except ImportError:
     torch = None
 
 logger = logging.getLogger("sensenova_decision")
-
-
-def _safe_cuda_empty_cache(device: Any) -> None:
-    if torch is None or getattr(device, "type", "") != "cuda":
-        return
-    try:
-        if torch.cuda.is_available():
-            with torch.cuda.device(device):
-                torch.cuda.empty_cache()
-    except Exception as exc:
-        if is_unrecoverable_device_error(exc):
-            if isinstance(exc, UnrecoverableDeviceError):
-                raise
-            raise UnrecoverableDeviceError(str(exc)) from exc
-
 
 _SINGLE_GRAPH_ALLOWED_INPUT_KEYS: frozenset[str] = frozenset(
     {
@@ -59,24 +46,6 @@ _SINGLE_GRAPH_ALLOWED_INPUT_KEYS: frozenset[str] = frozenset(
         "mm_token_type_ids",
     }
 )
-
-
-def _module_has_hooks_or_override(mod: Any) -> bool:
-    if mod is None:
-        return False
-    if (
-        getattr(mod, "_hf_hook", None) is not None
-        or bool(getattr(mod, "_forward_hooks", None))
-        or bool(getattr(mod, "_forward_pre_hooks", None))
-    ):
-        return True
-    inst_dict = getattr(mod, "__dict__", None)
-    if isinstance(inst_dict, Mapping) and "forward" in inst_dict:
-        fwd = inst_dict["forward"]
-        func = getattr(fwd, "__func__", fwd)
-        if not getattr(func, "_sensenova_managed_forward", False):
-            return True
-    return False
 
 
 def _detect_lm_is_causal(language_model: Any, qwen_model: Any) -> bool | None:

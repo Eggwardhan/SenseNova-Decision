@@ -8,7 +8,7 @@ import os
 from typing import Any, Mapping, Sequence
 import weakref
 
-from .. import InputValidationError
+from .. import InputValidationError, UnrecoverableDeviceError, is_unrecoverable_device_error
 
 DEFAULT_GRAPH_BUCKETS: tuple[int, ...] = (192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)
 WARMUP_GRAPH_BUCKETS: tuple[int, ...] = (256, 512, 1024, 2048, 4096)
@@ -125,14 +125,14 @@ def resolve_block_bidirectional_cuda_graph_mode(
     elif mode is None:
         selected = "off"
     elif isinstance(mode, bool) or not isinstance(mode, str):
-        raise ValueError(
+        raise InputValidationError(
             f"Invalid block_bidirectional cuda_graph mode {mode!r}; expected one of: {', '.join(CUDA_GRAPH_MODES)}"
         )
     else:
         selected = mode.strip()
     lowered = selected.lower()
     if lowered not in CUDA_GRAPH_MODES:
-        raise ValueError(
+        raise InputValidationError(
             f"Invalid block_bidirectional cuda_graph mode {selected!r}; expected one of: {', '.join(CUDA_GRAPH_MODES)}"
         )
     return lowered
@@ -587,7 +587,7 @@ def is_graph_runner_reserved(runner: Any) -> bool:
 
 
 def is_block_bidir_runner_reserved(runner: Any) -> bool:
-    """Return True when a block-bidirectional runner is unclosed and active or holds captured 3D graph slots."""
+    """Return True when a block-bidirectional runner is unclosed and reserved (mode != 'off' or active/captured)."""
     if runner is None or getattr(runner, "_closed", False):
         return False
     if getattr(runner, "_graph_slots", None):
@@ -603,7 +603,54 @@ def is_block_bidir_runner_reserved(runner: Any) -> bool:
         stats is None or getattr(stats, "reason", None) == "training_mode"
     ):
         return True
+    owner_ref = getattr(runner, "_owner_predictor_ref", None)
+    if owner_ref is not None:
+        owner = owner_ref() if callable(owner_ref) else owner_ref
+        if owner is None or getattr(owner, "_closed", False):
+            return False
+    if stats is not None and getattr(stats, "mode", "off") != "off":
+        return True
     return False
+
+
+def module_has_hooks_or_override(mod: Any) -> bool:
+    """Return True when ``mod`` has external forward hooks or an unmanaged instance forward override."""
+    if mod is None:
+        return False
+    if (
+        getattr(mod, "_hf_hook", None) is not None
+        or bool(getattr(mod, "_forward_hooks", None))
+        or bool(getattr(mod, "_forward_pre_hooks", None))
+    ):
+        return True
+    inst_dict = getattr(mod, "__dict__", None)
+    if isinstance(inst_dict, Mapping) and "forward" in inst_dict:
+        fwd = inst_dict["forward"]
+        func = getattr(fwd, "__func__", fwd)
+        if not getattr(func, "_sensenova_managed_forward", False):
+            return True
+    return False
+
+
+def safe_cuda_empty_cache(device: Any) -> None:
+    """Release cached CUDA allocator blocks on ``device`` without masking sticky device faults."""
+    if device is None or getattr(device, "type", "") != "cuda":
+        return
+    try:
+        import torch
+    except ImportError:
+        return
+    if torch is None:
+        return
+    try:
+        if torch.cuda.is_available():
+            with torch.cuda.device(device):
+                torch.cuda.empty_cache()
+    except Exception as exc:
+        if is_unrecoverable_device_error(exc):
+            if isinstance(exc, UnrecoverableDeviceError):
+                raise
+            raise UnrecoverableDeviceError(str(exc)) from exc
 
 
 def tag_module_tree_owner(root: Any, attr_name: str, owner: Any) -> None:

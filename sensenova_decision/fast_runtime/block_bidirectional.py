@@ -26,9 +26,14 @@ import math
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+import weakref
 
-import torch
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn.functional as F
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
 
 from .. import InputValidationError, UnrecoverableDeviceError, is_unrecoverable_device_error
 from .constants import (
@@ -50,13 +55,16 @@ from .constants import (
     is_block_bidir_runner_reserved,
     iter_module_tree,
     iter_module_tree_owners,
+    module_has_hooks_or_override as _module_has_hooks_or_override,
     resolve_attention_config_flags,
+    resolve_block_bidirectional_cuda_graph_mode,
     resolve_block_bidirectional_mode,
-    resolve_cuda_graph_mode,
+    safe_cuda_empty_cache as _safe_cuda_empty_cache,
     select_block_bidir_bucket,
     tag_module_tree_owner,
 )
 from .precision import fp32_lm_head_logits
+from .quantization.fusion import clear_fusion_caches
 
 logger = logging.getLogger("sensenova_decision.fast_runtime.block_bidirectional")
 
@@ -79,17 +87,14 @@ _ALLOWED_INPUT_KEYS: frozenset[str] = frozenset(
     }
 )
 
-_TOKEN_ID_DTYPES: tuple[torch.dtype, ...] = (
-    torch.int64,
-    torch.int32,
+_TOKEN_ID_DTYPES: tuple[Any, ...] = (
+    (torch.int64, torch.int32) if torch is not None else ()
 )
 
-_INTEGER_DTYPES: tuple[torch.dtype, ...] = (
-    torch.int64,
-    torch.int32,
-    torch.int16,
-    torch.int8,
-    torch.uint8,
+_INTEGER_DTYPES: tuple[Any, ...] = (
+    (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+    if torch is not None
+    else ()
 )
 
 
@@ -97,24 +102,6 @@ def _is_oom_error(exc: BaseException) -> bool:
     if type(exc).__name__ == "OutOfMemoryError":
         return True
     return "out of memory" in str(exc).lower()
-
-
-def _module_has_hooks_or_override(mod: Any) -> bool:
-    if mod is None:
-        return False
-    if (
-        getattr(mod, "_hf_hook", None) is not None
-        or bool(getattr(mod, "_forward_hooks", None))
-        or bool(getattr(mod, "_forward_pre_hooks", None))
-    ):
-        return True
-    inst_dict = getattr(mod, "__dict__", None)
-    if isinstance(inst_dict, Mapping) and "forward" in inst_dict:
-        fwd = inst_dict["forward"]
-        func = getattr(fwd, "__func__", fwd)
-        if not getattr(func, "_sensenova_managed_forward", False):
-            return True
-    return False
 
 
 def _model_has_bypassed_hooks_or_overrides(backbone: Any, language_model: Any) -> bool:
@@ -146,19 +133,6 @@ def _model_has_bypassed_hooks_or_overrides(backbone: Any, language_model: Any) -
     return False
 
 
-def _safe_cuda_empty_cache(device: Any) -> None:
-    if device is None or getattr(device, "type", None) != "cuda":
-        return
-    try:
-        with torch.cuda.device(device):
-            torch.cuda.empty_cache()
-    except Exception as exc:
-        if is_unrecoverable_device_error(exc):
-            if isinstance(exc, UnrecoverableDeviceError):
-                raise
-            raise UnrecoverableDeviceError(str(exc)) from exc
-
-
 class _BlockBidirectionalIneligibleError(RuntimeError):
     def __init__(self, reason: str, message: str | None = None) -> None:
         super().__init__(message or reason)
@@ -184,10 +158,14 @@ def build_block_bidirectional_mask(
     *,
     state_causal: bool = False,
     question_causal: bool = False,
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype | None = None,
     device: torch.device | str = "cpu",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build additive block-diagonal mask, per-question RoPE positions, and block labels."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for build_block_bidirectional_mask")
+    if dtype is None:
+        dtype = torch.float32
     s_len = _strict_int(state_len, "state_len")
     if s_len < 0:
         raise ValueError(f"state_len must be >= 0, got {state_len}")
@@ -239,10 +217,14 @@ def pack_shared_state_questions(
     *,
     state_causal: bool = False,
     question_causal: bool = False,
-    dtype: torch.dtype = torch.float32,
+    dtype: torch.dtype | None = None,
     device: torch.device | str = "cpu",
 ) -> PackedSharedStateBatch:
     """Pack one shared state token sequence with multiple isolated question suffixes."""
+    if torch is None:
+        raise RuntimeError("PyTorch is required for pack_shared_state_questions")
+    if dtype is None:
+        dtype = torch.float32
     s_ids = [_strict_int(t, "state_token_id") for t in state_ids]
     q_lists = [[_strict_int(t, "question_token_id") for t in q] for q in question_id_lists]
     q_lens = [len(q) for q in q_lists]
@@ -1208,6 +1190,8 @@ class _BlockBidirGraphSlot:
         use_cuda_graph: bool,
         graph_factory: Callable[[], Any] | None = None,
     ) -> None:
+        if torch is None:
+            raise RuntimeError("PyTorch is required for _BlockBidirGraphSlot")
         self.lm = language_model
         self.p_bucket, self.m_bucket, self.s_bucket = (
             int(bucket[0]),
@@ -1657,7 +1641,12 @@ class BlockBidirectionalRunner:
         )
         if resolved_mode not in BLOCK_BIDIRECTIONAL_MODES:
             raise ValueError(f"Unsupported block_bidirectional mode: {resolved_mode!r}")
-        resolved_graph_mode = resolve_cuda_graph_mode(cuda_graph_mode, env=env)
+        resolved_graph_mode = resolve_block_bidirectional_cuda_graph_mode(
+            cuda_graph_mode,
+            env={} if _owner_predictor is not None else env,
+        )
+        if torch is None and model is not None:
+            raise RuntimeError("PyTorch is required for BlockBidirectionalRunner")
         if model is not None:
             self._assert_model_available_for_runner(model, owner_predictor=_owner_predictor)
         self.model = model
@@ -1680,6 +1669,9 @@ class BlockBidirectionalRunner:
         self._graph_factory = graph_factory
         self._lock = threading.RLock()
         self._closed = False
+        self._owner_predictor_ref = (
+            weakref.ref(_owner_predictor) if _owner_predictor is not None else None
+        )
         self.backbone, self.language_model = _resolve_backbones(model)
         self.capability = detect_block_bidirectional_capability(model)
 
@@ -1688,6 +1680,7 @@ class BlockBidirectionalRunner:
         self._disabled_graph_buckets: set[tuple[int, int, int]] = set()
         self._logged_graph_events: set[tuple[tuple[int, int, int], str]] = set()
         self._graph_pool: Any = None
+        self._runtime_device: Any = None
         self._graph_device: torch.device | None = None
         self._graph_dtype: torch.dtype | None = None
         self._graph_hidden_size: int = 0
@@ -1832,9 +1825,18 @@ class BlockBidirectionalRunner:
 
     def _configure_graph_eligibility_locked(self) -> None:
         self._clear_graph_slots_locked()
+        embed_mod = getattr(self.language_model, "embed_tokens", None)
+        if embed_mod is not None and hasattr(embed_mod, "weight"):
+            self._runtime_device = embed_mod.weight.device
+        else:
+            self._runtime_device = None
         if not self.stats.enabled:
             self.stats.cuda_graph_enabled = False
             self.stats.cuda_graph_disabled_reason = self.stats.reason
+            return
+        if torch is None:
+            self.stats.cuda_graph_enabled = False
+            self.stats.cuda_graph_disabled_reason = "torch_unavailable"
             return
         if self._is_training_mode():
             self.stats.cuda_graph_enabled = False
@@ -1854,7 +1856,6 @@ class BlockBidirectionalRunner:
             self.stats.cuda_graph_enabled = False
             self.stats.cuda_graph_disabled_reason = "expandable_segments"
             return
-        embed_mod = getattr(self.language_model, "embed_tokens", None)
         if embed_mod is None or not hasattr(embed_mod, "weight"):
             self.stats.cuda_graph_enabled = False
             self.stats.cuda_graph_disabled_reason = "missing_embeddings"
@@ -1906,14 +1907,16 @@ class BlockBidirectionalRunner:
         """Release all captured block-bidirectional CUDA Graphs, static buffers, and ownership tags."""
         with self._lock:
             self._closed = True
-            if self.model is not None:
-                clear_module_tree_owner(self.model, "_sensenova_block_bidir_runner_ref", self)
+            model = self.model
+            if model is not None:
+                clear_module_tree_owner(model, "_sensenova_block_bidir_runner_ref", self)
+                clear_fusion_caches(model)
             self._clear_graph_slots_locked()
             self.stats.enabled = False
             self.stats.reason = "closed"
             self.stats.cuda_graph_enabled = False
             self.stats.cuda_graph_disabled_reason = "closed"
-            _safe_cuda_empty_cache(self._graph_device)
+            _safe_cuda_empty_cache(self._graph_device or self._runtime_device)
             self.model = None
             self.backbone = None
             self.language_model = None
@@ -1936,7 +1939,7 @@ class BlockBidirectionalRunner:
             if fails >= self.max_bucket_failures:
                 self._disabled_graph_buckets.add(bucket)
         gc.collect()
-        _safe_cuda_empty_cache(self._graph_device)
+        _safe_cuda_empty_cache(self._graph_device or self._runtime_device)
 
     def _log_graph_event_once(
         self,
@@ -1998,7 +2001,7 @@ class BlockBidirectionalRunner:
             if oldest_list in self.stats.cuda_graph_captured_buckets:
                 self.stats.cuda_graph_captured_buckets.remove(oldest_list)
             gc.collect()
-            _safe_cuda_empty_cache(self._graph_device)
+            _safe_cuda_empty_cache(self._graph_device or self._runtime_device)
 
         if not self._has_safe_vram_for_graph_capture_locked(bucket):
             self._log_graph_event_once(
@@ -2942,10 +2945,16 @@ class BlockBidirectionalRunner:
                         self.stats.fast_path_calls += 1
                         self.stats.fast_path_questions += len(sub_group)
                     except _BlockBidirectionalIneligibleError as exc:
+                        if self.model is not None:
+                            clear_fusion_caches(self.model)
                         fallback_reason = exc.reason
                     except ValueError:
+                        if self.model is not None:
+                            clear_fusion_caches(self.model)
                         raise
                     except Exception as exc:
+                        if self.model is not None:
+                            clear_fusion_caches(self.model)
                         if is_unrecoverable_device_error(exc):
                             if isinstance(exc, UnrecoverableDeviceError):
                                 raise
@@ -2959,7 +2968,7 @@ class BlockBidirectionalRunner:
                     if fallback_reason is not None:
                         if fallback_reason == "oom":
                             gc.collect()
-                            _safe_cuda_empty_cache(self._graph_device)
+                            _safe_cuda_empty_cache(self._graph_device or self._runtime_device)
                         self._record_fallback(fallback_reason)
                         for qid, question in sub_group:
                             computed[qid] = self._run_fallback_single(

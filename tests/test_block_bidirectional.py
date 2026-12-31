@@ -376,6 +376,29 @@ class StdlibConfigAndCLITests(unittest.TestCase):
         with self.assertRaises(InputValidationError):
             resolve_block_bidirectional_mode("auto", env={"SENSENOVA_BLOCK_BIDIRECTIONAL": "bogus"})
 
+        from sensenova_decision.fast_runtime import resolve_block_bidirectional_cuda_graph_mode
+
+        self.assertEqual(resolve_block_bidirectional_cuda_graph_mode(None, env={}), "off")
+        self.assertEqual(
+            resolve_block_bidirectional_cuda_graph_mode(
+                "off", env={"SENSENOVA_BLOCK_BIDIR_CUDA_GRAPH": "lazy"}
+            ),
+            "lazy",
+        )
+        self.assertEqual(
+            resolve_block_bidirectional_cuda_graph_mode(
+                "lazy", env={"SENSENOVA_BLOCK_BIDIR_CUDA_GRAPH": "off"}
+            ),
+            "off",
+        )
+        for bad in ("invalid", True, False, 123):
+            with self.assertRaises(InputValidationError):
+                resolve_block_bidirectional_cuda_graph_mode(bad, env={})
+        with self.assertRaises(InputValidationError):
+            resolve_block_bidirectional_cuda_graph_mode(
+                "off", env={"SENSENOVA_BLOCK_BIDIR_CUDA_GRAPH": "bogus"}
+            )
+
     def test_lazy_imports_keep_torch_unloaded(self):
         code = (
             "import sys\n"
@@ -386,6 +409,51 @@ class StdlibConfigAndCLITests(unittest.TestCase):
             "assert resolve_block_bidirectional_mode('auto', env={}) == 'auto'\n"
             "assert 'torch' not in sys.modules\n"
             "assert 'triton' not in sys.modules\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-S", "-B", "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_all_fast_runtime_exports_work_without_torch(self):
+        code = (
+            "import sys\n"
+            "sys.modules['torch'] = None\n"
+            "sys.modules['torch.nn'] = None\n"
+            "sys.modules['torch.nn.functional'] = None\n"
+            "import sensenova_decision.fast_runtime as fr\n"
+            "resolved = {name: getattr(fr, name) for name in fr.__all__}\n"
+            "assert len(resolved) == len(fr.__all__) and len(resolved) >= 86\n"
+            "assert fr.longest_common_token_prefix([[1, 2, 3, 4], [1, 2, 3, 9]]) == 3\n"
+            "savings = fr.estimate_shared_state_token_savings(100, [10, 10, 10])\n"
+            "assert savings['unpacked_tokens'] == 330.0 and savings['packed_tokens'] == 130.0\n"
+            "cap = fr.detect_block_bidirectional_capability(None)\n"
+            "assert cap['compatible'] is False and cap['incompatibility_reason'] == 'missing_language_model'\n"
+            "st = fr.BlockBidirectionalStats()\n"
+            "assert st.cuda_graph_mode == 'off'\n"
+            "empty_runner = fr.BlockBidirectionalRunner(None, mode='auto')\n"
+            "assert empty_runner.stats.enabled is False\n"
+            "empty_runner.close()\n"
+            "for fn in (\n"
+            "    lambda: fr.build_block_bidirectional_mask(4, [2, 2]),\n"
+            "    lambda: fr.pack_shared_state_questions([1, 2], [[3], [4]]),\n"
+            "    lambda: fr.BlockBidirectionalRunner(object(), mode='on'),\n"
+            "    lambda: fr._BlockBidirGraphSlot(\n"
+            "        language_model=None, bucket=(8, 2, 4), hidden_size=8, num_layers=1,\n"
+            "        state_causal=False, question_causal=False, dtype=None, device='cpu',\n"
+            "        graph_pool=None, use_cuda_graph=False,\n"
+            "    ),\n"
+            "):\n"
+            "    try:\n"
+            "        fn()\n"
+            "    except RuntimeError:\n"
+            "        pass\n"
+            "    else:\n"
+            "        raise AssertionError('Expected RuntimeError when torch is unavailable')\n"
         )
         proc = subprocess.run(
             [sys.executable, "-S", "-B", "-c", code],
@@ -4333,6 +4401,147 @@ class PR7IntegrationAndSafetyTests(unittest.TestCase):
             st = pred.runtime_status()["block_bidirectional"]
             self.assertEqual(st["fast_path_calls"], 1)
             self.assertEqual(st["fast_path_questions"], 2)
+
+    def test_1d_cuda_graph_env_does_not_override_3d_eager_default_or_explicit_off(self):
+        from sensenova_decision.fast_runtime.block_bidirectional import BlockBidirectionalRunner
+        from sensenova_decision.inference import Predictor
+
+        for one_d_mode in ("auto", "lazy"):
+            model, _, _ = _build_hybrid_model(is_causal=False, seed=121)
+            proc = _SyntheticMultiQuestionProcessor()
+            env_patch = {"SENSENOVA_CUDA_GRAPH": one_d_mode}
+            with patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("SENSENOVA_BLOCK_BIDIR_CUDA_GRAPH", None)
+                with Predictor(
+                    model,
+                    proc,
+                    cuda_graph=one_d_mode,
+                    block_bidirectional="on",
+                    defer_warmup=True,
+                ) as pred:
+                    bb = pred.runtime_status()["block_bidirectional"]
+                    self.assertEqual(bb["cuda_graph_mode"], "off")
+                    self.assertFalse(bb["cuda_graph_enabled"])
+                    self.assertEqual(bb["cuda_graph_disabled_reason"], "eager_default")
+
+            model2, _, _ = _build_hybrid_model(is_causal=False, seed=122)
+            proc2 = _SyntheticMultiQuestionProcessor()
+            with patch.dict(
+                os.environ,
+                {
+                    "SENSENOVA_CUDA_GRAPH": one_d_mode,
+                    "SENSENOVA_BLOCK_BIDIR_CUDA_GRAPH": "off",
+                },
+                clear=False,
+            ):
+                with Predictor(
+                    model2,
+                    proc2,
+                    cuda_graph=one_d_mode,
+                    block_bidirectional="on",
+                    defer_warmup=True,
+                ) as pred2:
+                    bb2 = pred2.runtime_status()["block_bidirectional"]
+                    self.assertEqual(bb2["cuda_graph_mode"], "off")
+                    self.assertFalse(bb2["cuda_graph_enabled"])
+                    self.assertEqual(bb2["cuda_graph_disabled_reason"], "mode_off")
+
+                standalone = BlockBidirectionalRunner(
+                    model2,
+                    mode="on",
+                    cuda_graph_mode="off",
+                    allow_cpu_simulation=True,
+                )
+                try:
+                    self.assertEqual(standalone.stats.cuda_graph_mode, "off")
+                    self.assertFalse(standalone.stats.cuda_graph_enabled)
+                    self.assertEqual(standalone.stats.cuda_graph_disabled_reason, "mode_off")
+                finally:
+                    standalone.close()
+
+    def test_eager_oom_fallback_and_close_flush_fusion_caches_and_runtime_device(self):
+        import sensenova_decision.fast_runtime.block_bidirectional as bb_mod
+        from sensenova_decision.fast_runtime.block_bidirectional import BlockBidirectionalRunner
+
+        model, _, _ = _build_hybrid_model(is_causal=True, seed=123)
+        proc = _SyntheticMultiQuestionProcessor()
+        runner = BlockBidirectionalRunner(
+            model,
+            mode="auto",
+            cuda_graph_mode="off",
+        )
+        try:
+            self.assertIsNone(runner._graph_device)
+            self.assertIsNotNone(runner._runtime_device)
+            self.assertEqual(runner._runtime_device, model.model.language_model.embed_tokens.weight.device)
+
+            payload = self._make_payload(2)
+            encoded = list(proc.encode(payload))
+            criteria = {qid: payload["questions"][qid].get("criteria") for qid in payload["questions"]}
+
+            cleared_models: list[object] = []
+            emptied_devices: list[object] = []
+
+            with (
+                patch.object(
+                    runner,
+                    "_run_group",
+                    side_effect=RuntimeError("CUDA out of memory while running eager group"),
+                ),
+                patch.object(
+                    bb_mod,
+                    "clear_fusion_caches",
+                    side_effect=lambda m: cleared_models.append(m) or 0,
+                ),
+                patch.object(
+                    bb_mod,
+                    "_safe_cuda_empty_cache",
+                    side_effect=lambda dev: emptied_devices.append(dev),
+                ),
+            ):
+                out = runner.predict_questions(encoded, criteria, sequential_fn=model)
+                self.assertEqual(len(out), 2)
+                self.assertEqual(runner.stats.fallback_reasons.get("oom"), 1)
+                self.assertEqual(cleared_models, [model])
+                self.assertEqual(emptied_devices, [runner._runtime_device])
+
+                runner.close()
+                self.assertEqual(cleared_models, [model, model])
+                self.assertEqual(emptied_devices, [runner._runtime_device, runner._runtime_device])
+        finally:
+            runner.close()
+
+    def test_standalone_auto_runner_on_stock_checkpoint_reserves_model_until_closed(self):
+        from sensenova_decision.fast_runtime import is_block_bidir_runner_reserved
+        from sensenova_decision.fast_runtime.block_bidirectional import BlockBidirectionalRunner
+        from sensenova_decision.fast_runtime.fused_ops import install_fast_prefill
+        from sensenova_decision.fast_runtime.quantization.fusion import (
+            assert_model_ready_for_quantization,
+        )
+        from sensenova_decision.inference import Predictor
+
+        model, _, _ = _build_hybrid_model(is_causal=False, seed=124)
+        proc = _SyntheticMultiQuestionProcessor()
+        runner = BlockBidirectionalRunner(model, mode="auto")
+        try:
+            self.assertEqual(runner.stats.mode, "auto")
+            self.assertFalse(runner.stats.enabled)
+            self.assertTrue(is_block_bidir_runner_reserved(runner))
+
+            with self.assertRaises(RuntimeError):
+                BlockBidirectionalRunner(model, mode="on")
+            with self.assertRaises(RuntimeError):
+                Predictor(model, proc, cuda_graph="off", block_bidirectional="off")
+            with self.assertRaises(RuntimeError):
+                assert_model_ready_for_quantization(model)
+            with self.assertRaises(RuntimeError):
+                install_fast_prefill(model)
+        finally:
+            runner.close()
+
+        self.assertFalse(is_block_bidir_runner_reserved(runner))
+        with Predictor(model, proc, cuda_graph="off", block_bidirectional="off") as pred:
+            self.assertFalse(pred.runtime_status()["block_bidirectional"]["enabled"])
 
 
 if __name__ == "__main__":

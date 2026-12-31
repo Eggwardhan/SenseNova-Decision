@@ -457,11 +457,6 @@ def _collect_runtime_ownership(
     )
 
 
-def _has_active_or_captured_graph_runner(root_model: Any) -> bool:
-    _, runners, _, _ = _collect_runtime_ownership(root_model)
-    return any(is_graph_runner_reserved(runner) for runner in runners)
-
-
 def _has_existing_quantization_or_fusion(
     root_model: Any,
     *,
@@ -510,12 +505,10 @@ def assert_model_ready_for_quantization(
             "optimizations (install_fast_prefill). Uninstall fast prefill or pass quantization=... "
             "to load_model()/Predictor() instead."
         )
-    if any(is_graph_runner_reserved(runner) for runner in related_runners) or any(
-        is_block_bidir_runner_reserved(runner) for runner in related_bb_runners
-    ):
+    if any(is_graph_runner_reserved(runner) for runner in related_runners):
         raise RuntimeError(
             "Quantization must be applied at model initialization before attaching or capturing "
-            "CUDA Graphs or BlockBidirectionalRunner. Pass quantization=... to load_model()/Predictor() instead."
+            "CUDA Graphs. Pass quantization=... to load_model()/Predictor() instead."
         )
     if any(_has_existing_quantization_or_fusion(obj) for obj in related_roots) or (
         bool(all_extra) and _has_existing_quantization_or_fusion(root_model, extra_nodes=all_extra)
@@ -528,6 +521,11 @@ def assert_model_ready_for_quantization(
         raise RuntimeError(
             "Quantization cannot be applied to a model or submodule owned by an active Predictor. "
             "Pass quantization=... to load_model()/Predictor() at initialization instead."
+        )
+    if any(is_block_bidir_runner_reserved(runner) for runner in related_bb_runners):
+        raise RuntimeError(
+            "Quantization must be applied at model initialization before attaching or capturing "
+            "BlockBidirectionalRunner. Pass quantization=... to load_model()/Predictor() instead."
         )
 
 
