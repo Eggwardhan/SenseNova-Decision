@@ -1,7 +1,12 @@
 """Run SenseNova-Decision-4B using the released Safetensors weights."""
 
 __all__ = [
+    "CoarseToFineConfig",
+    "ContextLengthError",
+    "CropWindow",
+    "DEFAULT_IMAGE_MAX_PIXELS",
     "DeviceUnavailableError",
+    "HIGHRES_IMAGE_MAX_PIXELS",
     "InferenceMemoryError",
     "InputValidationError",
     "UnrecoverableDeviceError",
@@ -20,6 +25,10 @@ class DeviceUnavailableError(RuntimeError):
 
 class InputValidationError(ValueError):
     """Client request schema, route, profile, or media validation error (maps to HTTP 400)."""
+
+
+class ContextLengthError(InputValidationError):
+    """Encoded prompt and media exceed the active context window limit."""
 
 
 class UnrecoverableDeviceError(RuntimeError):
@@ -70,6 +79,9 @@ def load_model(
     config_path=None,
     settings_overrides=None,
     calibrator=None,
+    image_max_pixels=None,
+    coarse_to_fine=None,
+    max_forward_passes=None,
 ):
     """Load local weights. Import the PyTorch runtime only for inference."""
     from .inference import load_model as load
@@ -89,4 +101,15 @@ def load_model(
         config_path=config_path,
         settings_overrides=settings_overrides,
         calibrator=calibrator,
+        image_max_pixels=image_max_pixels,
+        coarse_to_fine=coarse_to_fine,
+        max_forward_passes=max_forward_passes,
     )
+
+
+from .coarse_to_fine import (  # noqa: E402
+    CoarseToFineConfig,
+    CropWindow,
+    DEFAULT_IMAGE_MAX_PIXELS,
+    HIGHRES_IMAGE_MAX_PIXELS,
+)

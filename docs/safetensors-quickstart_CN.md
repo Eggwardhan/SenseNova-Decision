@@ -198,3 +198,44 @@ curl -i -sS -H 'Content-Type: application/json' \
   --data '{"model":"SenseNova-Decision-raw","profile":"decisive","state":"包裹未装车。","questions":{"loaded":{"type":"noul","instructions":"包裹是否已装车？"}}}' \
   http://127.0.0.1:18777/v1/decisions
 ```
+
+## 4. 高分辨率（`3.28M`）与可选 Coarse-to-Fine（`coarse_to_fine`）定位细化
+
+默认情况下，SenseNova-Decision 保持 `image_max_pixels = 1638400`（`1.64M`）与单次前向推理，确保与既有调用和权重完全向后兼容。针对高分辨率屏幕、细密界面或超长页面，可按需开启以下两项能力：
+
+- **可配置高分辨率输入（`image_max_pixels` 最高支持 `3276800` / `3.28M`）**：支持通过权重目录 `config.json`、Python `load_model(..., image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS)`、命令行 `--image-max-pixels 3276800` 或单次请求 JSON 字段 `"image_max_pixels": 3276800` 覆盖。注意 Structured JSON 资产仍受单边 `1568 px` 上限约束，4K / `3.28M` 输入请使用原生 `images` 格式。
+- **Coarse-to-Fine（`coarse_to_fine`）全图优先单次定位细化**：默认关闭，仅作用于单图 `bbox` / `box` 定位问题。省略 `coarse_to_fine`（或在 `load_model()` 传入 `None` / `False`）时默认关闭；传入 `True`、`CoarseToFineConfig(...)` 或 JSON 配置对象时自动启用（除非显式设置 `enabled=False`；JSON 请求如需关闭请省略字段或传入 `false`，不要传 `null`）。第一阶段执行全图粗定位；仅当目标在实际处理分辨率下偏小且能带余量完整包入不超过 `refine_max_pixels` 的原生分辨率裁剪窗口（零二次下采样）时，第二阶段执行单次精修，并通过内边触碰、退化框与置信度门控及精确逆映射还原至全图 `[0, 1]` 坐标（否则保留全图粗框）。
+
+```python
+import json
+from pathlib import Path
+
+from sensenova_decision import load_model
+from sensenova_decision.coarse_to_fine import CoarseToFineConfig, HIGHRES_IMAGE_MAX_PIXELS
+
+payload = json.loads(Path("examples/image.json").read_text(encoding="utf-8"))
+predictor = load_model(
+    "./models/SenseNova-Decision-4B",
+    image_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
+    coarse_to_fine=CoarseToFineConfig(
+        coarse_max_pixels=HIGHRES_IMAGE_MAX_PIXELS,
+        refine_max_pixels=1_638_400,
+    ),
+)
+result = predictor.predict(payload)
+print(result["answers"])
+```
+
+命令行与 HTTP 服务示例：
+
+```bash
+# 生成高分辨率 C2F 定位请求并通过本地 CLI 执行
+python examples/locate.py --image photo.png --image-max-pixels 3276800 --coarse-to-fine "提交按钮" \
+  | python inference.py --model ./models/SenseNova-Decision-4B --input -
+
+# 或在 Safetensors HTTP 服务中默认启用高分辨率与 Coarse-to-Fine
+python serve_sensenova_decision.py \
+  --safetensors ./models/SenseNova-Decision-4B \
+  --image-max-pixels 3276800 \
+  --coarse-to-fine
+```

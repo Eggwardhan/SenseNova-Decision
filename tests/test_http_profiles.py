@@ -63,17 +63,35 @@ class _DeterministicPredictorDouble:
         config_path=None,
         settings_overrides=None,
         calibrator=None,
+        image_max_pixels=None,
+        coarse_to_fine=None,
+        max_forward_passes=None,
         fixed_noul=0.5,
         fixed_box_conf=0.75,
         sleep_s=0.0,
         raise_in_predict=None,
     ):
+        from sensenova_decision.coarse_to_fine import (
+            DEFAULT_IMAGE_MAX_PIXELS,
+            parse_coarse_to_fine_config,
+            validate_max_forward_passes,
+        )
+
         self.profile = profile
         self.fast_kernels = fast_kernels
         self.cuda_graph_mode = cuda_graph
         self.configured_cuda_graph_mode = configured_cuda_graph or cuda_graph
         self.defer_warmup = defer_warmup
         self.base_model = base_model
+        self.image_max_pixels = (
+            int(image_max_pixels)
+            if isinstance(image_max_pixels, int) and not isinstance(image_max_pixels, bool)
+            else DEFAULT_IMAGE_MAX_PIXELS
+        )
+        self.coarse_to_fine = parse_coarse_to_fine_config(
+            coarse_to_fine, default_coarse_max_pixels=self.image_max_pixels
+        )
+        self.max_forward_passes = validate_max_forward_passes(max_forward_passes, allow_none=True)
         self.enable_profile_routes = enable_profile_routes
         self.allow_request_profile = allow_request_profile
         self.fixed_noul = fixed_noul
@@ -148,6 +166,9 @@ class _DeterministicPredictorDouble:
             },
             "fp32_heads": {h: "torch.float32" for h in heads},
             "readout_precision": {h: dict(precision_entry) for h in heads},
+            "image_max_pixels": self.image_max_pixels,
+            "coarse_to_fine": self.coarse_to_fine.to_dict(),
+            "max_forward_passes": self.max_forward_passes,
         }
 
     def close(self):
@@ -231,6 +252,10 @@ class _DeterministicPredictorDouble:
             resolved.effective_profile if profile is None else profile
         )
         native_req = normalize_request(encode_payload)
+        if self.max_forward_passes is not None and len(native_req["questions"]) > self.max_forward_passes:
+            raise InputValidationError(
+                f"Request has {len(native_req['questions'])} questions, exceeding max_forward_passes ({self.max_forward_passes})"
+            )
         has_image = bool(native_req.get("images")) or any(
             bool(q.get("images")) for q in native_req["questions"].values()
         )
@@ -269,7 +294,7 @@ class _DeterministicPredictorDouble:
 
 
 @contextmanager
-def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config=None):
+def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config=None, *, load_model_fn=None):
     predictor_kwargs = dict(predictor_kwargs or {})
     public_sig = inspect.signature(sensenova_pkg.load_model)
 
@@ -289,7 +314,7 @@ def _running_safetensors_http_server(argv, predictor_kwargs=None, profile_config
     if profile_config is not None:
         args.profile_config = profile_config
     with (
-        patch("sensenova_decision.load_model", side_effect=fake_load_model),
+        patch("sensenova_decision.load_model", side_effect=load_model_fn or fake_load_model),
         patch(
             "sensenova_decision.fast_runtime.executor.resolve_target_device",
             side_effect=fake_resolve_device,
